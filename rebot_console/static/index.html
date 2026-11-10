@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="rebot-token" content="__REBOT_TOKEN__">
+  <meta name="color-scheme" content="light">
+  <title>reBot · 示教控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#workspace" aria-label="reBot 工作台"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M8 28V13h10l6 7-5 6H8m16-6 8-7M6 31h16M29 9l6 5M17 13V7"/><circle cx="17" cy="13" r="3"/><circle cx="24" cy="20" r="3"/></svg><span>reBot<span class="brand-dot">.</span></span></a>
+
+    <nav aria-label="主导航">
+      <button class="nav-item active" data-view="workspace"><span class="nav-symbol">⌘</span>工作台</button>
+      <button class="nav-item" data-view="episodes"><span class="nav-symbol">▤</span>演示与回放</button>
+      <button class="nav-item" data-view="dataset"><span class="nav-symbol">▦</span>数据集</button>
+      <button class="nav-item" data-view="settings"><span class="nav-symbol">⚙</span>设备设置</button>
+      <button class="nav-item" data-view="guide"><span class="nav-symbol">?</span>使用指南</button>
+    </nav>
+    <div class="sidebar-bottom">B601-DM</div>
+  </aside>
+  <div class="main-shell">
+    <header class="topbar"><div class="breadcrumb"><strong id="breadcrumb">工作台</strong></div><div class="top-status"><span id="mode-badge" class="badge mock">模拟</span><span class="connection" id="connection"><i></i>等待服务</span><span id="record-indicator" class="record-indicator" hidden>● 录制中</span></div></header>
+    <main>
+      <div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="notice-close" class="icon-button" aria-label="关闭提示">×</button></div>
+      <section class="view active" id="view-workspace" aria-labelledby="workspace-title">
+        <div class="page-heading"><div><h1 id="workspace-title">工作台</h1></div><button class="button danger stop-button" data-action="hold" id="stop-button"><span>■</span>停止并保持<kbd>Esc</kbd></button></div>
+        <div class="mode-note" id="mode-note" hidden></div>
+        <div class="service-note" id="status-notices" hidden></div>
+        <div class="workspace-grid">
+          <div class="vision-area"><div class="section-heading"><h2>相机</h2><span class="muted" id="camera-summary">等待相机状态</span></div>
+            <div class="camera-grid"><article class="camera-card"><div class="camera-heading"><div><i></i><strong>前视相机</strong></div><span id="front-label" class="camera-label">未连接</span></div><div class="camera-image"><img id="camera-front" alt="前视相机画面" hidden><div class="camera-placeholder" id="placeholder-front"><span class="camera-outline">▣</span><strong>等待前视画面</strong></div><span class="camera-source" id="source-front">NO SIGNAL</span><span class="crosshair" aria-hidden="true"></span></div><div class="camera-footer"><span id="front-health">等待连接</span></div></article>
+            <article class="camera-card"><div class="camera-heading"><div><i></i><strong>腕部相机</strong></div><span id="wrist-label" class="camera-label">未连接</span></div><div class="camera-image"><img id="camera-wrist" alt="腕部相机画面" hidden><div class="camera-placeholder" id="placeholder-wrist"><span class="camera-outline">▣</span><strong>等待腕部画面</strong></div><span class="camera-source" id="source-wrist">NO SIGNAL</span><span class="crosshair" aria-hidden="true"></span></div><div class="camera-footer"><span id="wrist-health">等待连接</span></div></article></div>
+            <article class="panel telemetry-panel"><div class="section-heading"><h2>关节反馈</h2><span class="badge neutral" id="feedback-badge">暂无反馈</span></div><div class="joint-grid" id="joints"></div><div class="telemetry-footer"><span><i class="teal-dot"></i>控制频率 <strong id="control-hz">—</strong> Hz</span><span>采样频率 <strong id="record-fps">—</strong> fps</span><span>关节角单位 rad · 夹爪 0 闭 / 1 开</span></div></article>
+            <div class="workspace-footnote"><span>↳</span><p>网页停止不能替代实体急停。</p><button class="text-button" data-go="guide">操作指南 ↗</button></div>
+          </div>
+          <aside class="control-area"><article class="panel device-panel"><div class="section-heading"><h2>设备控制</h2><span class="state-badge" id="state-badge">未连接</span></div><label class="field-label" for="mode-select">运行模式</label><select id="mode-select"><option value="mock">模拟</option><option value="hardware">实机</option></select><div class="connection-buttons"><button class="button primary" id="connect-button" data-action="connect">连接设备 <span>↗</span></button><button class="button secondary" id="disconnect-button" data-action="disconnect">断开</button></div><p class="field-help" id="connection-help"></p><div class="divider"></div><div class="control-label"><strong>控制状态</strong><span id="control-state">等待连接</span></div><button class="button teach-button" id="teach-button" data-action="teach"><span>⌁</span>进入手拖示教</button><p class="field-help" id="teach-help"></p><div class="gripper-heading"><label class="field-label" for="gripper-value">夹爪目标</label><output id="gripper-output">—</output></div><input id="gripper-value" type="range" min="0" max="1" step="0.05" value="0.5" aria-label="夹爪开合目标"><div class="gripper-buttons"><button class="button secondary" id="gripper-close" data-gripper="0">闭合 <kbd>C</kbd></button><button class="button secondary" id="gripper-open" data-gripper="1">张开 <kbd>O</kbd></button></div><p class="field-help" id="gripper-help"></p></article>
+          <article class="panel record-panel"><div class="section-heading"><h2>示教录制</h2></div><label class="field-label" for="task-input">任务</label><input id="task-input" type="text" maxlength="300" placeholder="把红色方块放入盒中"><div class="record-stats"><div><span>录制时长</span><strong id="elapsed">00:00<span>.0</span></strong></div><div><span>已采集帧</span><strong id="frame-count">0<small>帧</small></strong></div></div><button class="button record-button" id="record-button" data-action="record_start"><span class="record-circle"></span><span id="record-button-label">开始录制</span><kbd>R</kbd></button><p class="field-help" id="record-help">进入示教并填写任务后开始录制。</p><button class="demo-button" id="demo-button" data-action="demo"><span>◇</span>模拟一条演示<span>→</span></button></article></aside>
+        </div>
+      </section>
+      <section class="view" id="view-episodes" aria-labelledby="episodes-title"><div class="page-heading"><div><h1 id="episodes-title">演示与回放</h1></div><button class="button secondary" id="refresh-episodes">刷新</button></div><div class="data-summary" id="episode-summary"></div><div class="panel table-panel"><div class="section-heading"><h2>演示记录</h2><span class="muted">回放前请清空工作空间。</span></div><div class="table-scroll"><table><thead><tr><th>演示 / 任务</th><th>来源</th><th>采集情况</th><th>审查状态</th><th>操作</th></tr></thead><tbody id="episode-list"></tbody></table></div><div class="empty-state" id="episode-empty"><span>▤</span><h3>暂无演示</h3><p>请先录制一条演示。</p><button class="button secondary" data-go="workspace">前往工作台 →</button></div></div></section>
+      <section class="view" id="view-dataset" aria-labelledby="dataset-title"><div class="page-heading"><div><h1 id="dataset-title">数据集</h1></div><span class="badge neutral">LeRobot v3</span></div><div class="dataset-layout"><article class="panel"><div class="section-heading"><h2>选择演示</h2><button class="text-button" id="select-reviewed">全选已通过</button></div><div id="dataset-list" class="dataset-list"></div></article><article class="panel export-panel"><div class="section-heading"><h2>导出配置</h2></div><label class="field-label" for="split-select">目标划分</label><select id="split-select"><option value="train">训练集 · train</option><option value="validation">验证集 · validation</option></select><p class="export-explanation">仅导出已通过的演示。模拟数据独立保存。</p><button class="button primary" id="export-button">导出所选演示 <span>↗</span></button><p class="field-help" id="export-help">请先选择演示。</p><div id="export-result" class="export-result" hidden></div></article></div></section>
+      <section class="view" id="view-settings" aria-labelledby="settings-title"><div class="page-heading"><div><h1 id="settings-title">设备设置</h1></div></div><div class="settings-layout"><article class="panel"><div class="section-heading"><h2>实机准备状态</h2><span class="badge neutral" id="hardware-ready">尚未检查</span></div><div id="hardware-missing" class="check-list"><p>等待服务返回配置检查结果。</p></div><div class="divider"></div><h3>采集配置</h3><p class="field-help">断开设备后可修改。</p><label class="field-label settings-label" for="settings-task">默认任务</label><input id="settings-task" type="text" maxlength="300" placeholder="把红色方块放入盒中"><div class="camera-settings"><div><label class="field-label" for="front-index">前视相机索引</label><input id="front-index" type="number" min="0" max="99" value="0"></div><div><label class="field-label" for="wrist-index">腕部相机索引</label><input id="wrist-index" type="number" min="0" max="99" value="1"></div></div><button class="button primary" id="configure-button">保存配置 <span>↗</span></button><p class="field-help" id="configure-help">保存后请连接检查画面。</p></article><article class="panel setup-notes"><h2>实机检查</h2><ol><li><strong>确认 SDK 与环境</strong><p>确认 SDK、Python 与串口；CAN 仅保留一个控制进程。</p></li><li><strong>完成机械与夹爪标定</strong><p>确认零位、方向、限位与夹爪端点。</p></li><li><strong>核对双路相机</strong><p>检查视角、清晰度与帧时间。</p></li><li><strong>保持工作空间可控</strong><p>清空工作空间，准备实体急停。</p></li></ol><div class="mode-note compact">标定与验收完成后再启用实机。</div></article></div></section>
+      <section class="view" id="view-guide" aria-labelledby="guide-title"><div class="page-heading"><div><h1 id="guide-title">使用指南</h1></div></div><div class="guide-grid"><article class="panel guide-card"><span class="guide-number">01</span><h2>选择模式，连接设备</h2><p>选择模式并连接。实机缺失项见设备设置。</p></article><article class="panel guide-card"><span class="guide-number">02</span><h2>手拖示教，记录任务</h2><p>进入手拖示教，填写任务后录制。模拟模式可一键生成演示。</p></article><article class="panel guide-card"><span class="guide-number">03</span><h2>停止录制，审查结果</h2><p>结束录制后审查画面，标记成功或失败。失败记录保留，但不导出。</p></article><article class="panel guide-card"><span class="guide-number">04</span><h2>回放验证，分组导出</h2><p>清空工作空间后回放采集。选择成功演示，按训练或验证分组导出。</p></article></div><article class="panel shortcuts"><h2>操作快捷键</h2><div><span><kbd>Esc</kbd>停止并保持</span><span><kbd>R</kbd>开始 / 结束录制</span><span><kbd>O</kbd>夹爪张开</span><span><kbd>C</kbd>夹爪闭合</span></div><p>输入时仅 Esc 生效。停止并保持不归零、不主动断力矩。</p></article></section>
+      <footer class="page-footer"><span id="service-status">连接中…</span></footer>
+    </main>
+  </div>
+  <dialog id="review-dialog" aria-labelledby="review-title"><form id="review-form">
+    <div class="section-heading"><h2 id="review-title">审查演示</h2><button type="button" class="icon-button" id="close-review" aria-label="关闭审查">×</button></div>
+    <p id="review-description" class="muted"></p>
+    <section class="review-player" aria-label="录制画面预览">
+      <div class="preview-heading"><strong>录制画面</strong><span class="badge mock" id="preview-source">模拟数据</span></div>
+      <div class="review-cameras" id="review-cameras">
+        <div class="review-camera" id="preview-card-front"><div class="review-camera-title">前视相机</div><div class="review-camera-image"><img id="preview-front" alt="已录制的前视相机画面" hidden><span id="preview-error-front">等待录制画面</span></div></div>
+        <div class="review-camera" id="preview-card-wrist"><div class="review-camera-title">腕部相机</div><div class="review-camera-image"><img id="preview-wrist" alt="已录制的腕部相机画面" hidden><span id="preview-error-wrist">等待录制画面</span></div></div>
+      </div>
+      <p class="preview-empty" id="preview-empty" hidden>无可预览画面。</p>
+      <div class="preview-controls"><button type="button" class="button secondary" id="preview-play" disabled>▶ 播放画面</button><div class="preview-timeline"><label class="field-label" for="preview-frame" id="preview-position">第 0 / 0 帧 · 0.00 s</label><input id="preview-frame" type="range" min="0" max="0" step="1" value="0" disabled aria-label="录制帧时间线"></div></div>
+      <p class="preview-safety">仅预览画面，不驱动机械臂。</p>
+    </section>
+    <section class="review-quality" id="review-quality" aria-live="polite"><strong>检查中…</strong></section>
+    <div class="review-fields"><div><label class="field-label" for="review-result">任务结果</label><select id="review-result"><option value="true">成功</option><option value="false">失败（不导出）</option></select></div><div><label class="field-label" for="review-note">备注（可选）</label><textarea id="review-note" rows="3" maxlength="1000" placeholder="遮挡或失败原因"></textarea></div></div>
+    <p class="field-help" id="review-feedback"></p><button type="submit" class="button primary" id="review-submit">保存审查</button>
+  </form></dialog>
+</body>
+</html>

@@ -1,0 +1,42 @@
+{
+  "_notes": [
+    "EXAMPLE ONLY. All gains, ranges, signs, zeros and gripper endpoints require physical acceptance before setting verification flags.",
+    "Stock MotorBridge 0.5.0 (SDK lock) and installed 0.5.6 expose no feedback timestamp. Real motion stays blocked until a verified freshness adapter exists.",
+    "Do not set feedback_timestamp.verified based on the completion time of get_positions: that API can return cached data or zero.",
+    "Canonical model radians = sign * (raw motor radians - zero); canonical gripper 0=closed and 1=open.",
+    "Hardware YAML must select B601-DM, six arm joints plus one gripper, and the actual serial channel. Never change calibration through browser requests."
+  ],
+  "sdk_root": "/home/isaac/rebot_control/sdk",
+  "sdk_python": "/home/isaac/rebot_control/env/bin/python",
+  "hardware_yaml": "/home/isaac/rebot_control/sdk/config/rebotarm_dm.yaml",
+  "urdf_path": "/home/isaac/rebot_control/sdk/urdf/DM/urdf/ReBot_Arm_DM.urdf",
+  "serial_port": "/dev/ttyACM0",
+  "hardware_verified": false,
+  "calibration_confirmed": false,
+  "zero": [0, 0, 0, 0, 0, 0],
+  "sign": [1, 1, 1, 1, 1, 1],
+  "joint_limits": [[-1, 1], [-1, 1], [-1, 1], [-1, 1], [-1, 1], [-1, 1]],
+  "torque_limits": [3, 3, 3, 1, 1, 1],
+  "max_joint_velocity": [0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+  "gripper_closed": 0,
+  "gripper_open": 1,
+  "gripper_kp": 2,
+  "gripper_kd": 0.1,
+  "gripper_torque_limit": 0.5,
+  "gripper_rate": 0.2,
+  "teach_kp": [1.5, 1.5, 1.5, 1.5, 1.5, 1.5],
+  "teach_kd": [1, 1, 1, 1, 1, 1],
+  "hold_kp": [20, 20, 20, 8, 8, 8],
+  "hold_kd": [2, 2, 2, 1, 1, 1],
+  "transition_seconds": 0.5,
+  "control_hz": 100,
+  "feedback_timeout": 0.2,
+  "watchdog_seconds": 2,
+  "replay_start_tolerance": 0.08,
+  "feedback_timestamp": {
+    "field": "timestamp",
+    "unit": "seconds",
+    "clock": "monotonic",
+    "verified": false
+  }
+}

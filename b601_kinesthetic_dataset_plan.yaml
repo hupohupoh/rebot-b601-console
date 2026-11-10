@@ -1,0 +1,76 @@
+# Dataset design proposal; this is not a runnable robot-controller configuration.
+plan_status: proposal_not_implemented
+date: '2026-11-10'
+robot:
+  model: rebot_b601_dm
+  leader_arm_required: false
+  ros_required: false
+  hardware_validation: pending
+collection:
+  preferred_method: kinesthetic_then_successful_replay
+  control_process: official_sdk_gravity_compensation
+  can_port_owner_count: 1
+  sdk_control_hz_reference: 500
+  control_hz_acceptance: measure_on_device_before_recording
+  recorder_environment: /home/isaac/rebot_lerobot/.venv
+  record_fps: 20
+  stop_recording_behavior: end_episode_without_torque_off_or_auto_home
+  gripper_input_initial: keyboard_open_close
+  gripper_input_optional: foot_switch
+dataset:
+  name: b601_block_to_tray_v1
+  format: lerobot_v3
+  upload_to_hub: false
+  task: Pick up the red block and place it in the tray.
+  pilot_episodes: [5, 10]
+  successful_formal_episodes: 60
+  train_episodes: 50
+  validation_episodes: 10
+  initial_regions: 5
+  episodes_per_region: 12
+  split_group_key: source_demo_id
+  evaluation_trials: 20
+  target_episode_duration_s: [15, 25]
+  success_label_source: human_review_of_actual_execution
+cameras:
+  hardware_model: null
+  preferred_keys: [front, wrist]
+  preferred_capture_fps: 30
+  width: 640
+  height: 480
+  color_order: RGB
+  depth_required_for_initial_vla: false
+  missing_camera_policy: remove_feature_from_schema_do_not_duplicate_images
+features:
+  observation_state:
+    dtype: float32
+    shape: [7]
+    names: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_yaw, wrist_roll, gripper]
+    arm_units: radians_in_calibrated_model_coordinates
+    gripper_units: normalized_0_closed_1_open
+  action:
+    dtype: float32
+    shape: [7]
+    arm_units: radians_in_same_calibrated_model_coordinates
+    gripper_units: requested_normalized_0_closed_1_open
+    direct_teaching_label: next_sample_measured_arm_q_plus_current_gripper_request
+    direct_teaching_initial_shift_frames: 1
+    direct_teaching_shift_status: validate_with_tracking_and_learning_tests
+    direct_teaching_last_frame: discard
+    replay_label: effective_target_command_accepted_by_controller
+adapter:
+  current_follower_plugin_is_not_directly_compatible: true
+  validate_joint_order_zero_sign_and_gripper_endpoints: true
+  apply_mapping_exactly_once: true
+raw_logging:
+  required: [host_monotonic_timestamp, camera_timestamp, joint_position, joint_velocity, joint_torque, feedback_validity, gripper_observed, gripper_requested, control_mode, source_demo_id]
+quality:
+  only_successful_formal_episodes: true
+  missing_feedback_policy: mark_invalid_never_silently_fill_zero
+  image_state_alignment_initial_target_frames: 1
+  human_occlusion_policy: review_and_prefer_successful_replay
+  split_by_independent_demonstration: true
+  normalization_statistics: training_split_only
+storage:
+  initial_working_space_gib: [10, 20]
+  keep_raw_teaching_and_replay_logs: true

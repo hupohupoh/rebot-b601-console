@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.runtime/
+console_data/
+*.tar.gz
+node_modules/
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+*.log
+*.pid
+artifacts/*.json
+config/hardware.local.json
