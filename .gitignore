@@ -13,3 +13,4 @@ venv/
 *.pid
 artifacts/*.json
 config/hardware.local.json
+sirui_pj/b601_isaac_vla/
