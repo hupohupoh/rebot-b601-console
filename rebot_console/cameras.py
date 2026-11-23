@@ -20,9 +20,11 @@ def configure_lab_camera(source):
     node = Path(f"/dev/video{source}" if isinstance(source, int) else source).resolve()
     presets = {
         "usb-XHH-260509-ZW_IR-Camera_01.00.00-video-index0":
-            ("auto_exposure=1", "exposure_time_absolute=330,gamma=260"),
+            ("auto_exposure=1", "white_balance_automatic=0",
+             "exposure_time_absolute=330,white_balance_temperature=4200,"
+             "gamma=145,brightness=16,contrast=1,saturation=100"),
         "usb-Generic_USB_Camera_200901010001-video-index0":
-            ("auto_exposure=3", "exposure_dynamic_framerate=0"),
+            ("auto_exposure=3", "exposure_dynamic_framerate=0,white_balance_automatic=1"),
     }
     for identity, controls in presets.items():
         if (Path("/dev/v4l/by-id") / identity).resolve() == node:
