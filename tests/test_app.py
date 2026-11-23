@@ -2,6 +2,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rebot_console.app import ConsoleApp
 from rebot_console.control import ControlError
@@ -89,6 +90,71 @@ class ConsoleAppTests(unittest.TestCase):
         self.app.control.connected = False
         with self.assertRaises(ControlError):
             self.app.command("connect", mode="mock")
+
+    def start_camera_preview(self):
+        self.app.command("configure", config={"cameras": {"front": 0, "wrist": 2}})
+        with patch.object(self.app.cameras, "_capture"):
+            return self.app.command("camera_preview")
+
+    def test_camera_preview_never_connects_robot(self):
+        state = self.start_camera_preview()
+        self.assertTrue(state["camera_preview"])
+        self.assertFalse(state["connected"])
+        self.assertFalse(state["feedback_valid"])
+        self.assertEqual(self.app.cameras.mode, "hardware")
+        self.assertFalse(state["cameras"]["front"]["simulated"])
+        self.assertEqual(self.app.store.list(), [])
+        with self.assertRaises(ControlError):
+            self.app.command("record_start", task="不能记录虚拟关节和真实画面")
+
+    def test_camera_preview_requires_configured_device(self):
+        with self.assertRaisesRegex(ControlError, "相机"):
+            self.app.command("camera_preview")
+        self.assertFalse(self.app.cameras.active)
+
+    def test_camera_preview_cannot_replace_connected_robot_cameras(self):
+        self.app.command("connect", mode="mock")
+        with self.assertRaisesRegex(ControlError, "断开"):
+            self.app.command("camera_preview")
+        self.assertEqual(self.app.cameras.mode, "mock")
+
+    def test_preview_blocks_mixed_robot_sources(self):
+        self.start_camera_preview()
+        for action, payload in [("connect", {"mode": "mock"}), ("demo", {})]:
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(ControlError, "预览"):
+                    self.app.command(action, **payload)
+        self.assertFalse(self.app.control.snapshot()["connected"])
+        self.assertTrue(self.app.cameras.active)
+
+    def test_preview_mapping_updates_and_persists_without_connecting_robot(self):
+        from tests.test_devices import DEVICES
+        self.start_camera_preview()
+        mapping = {"front": DEVICES[1]["id"], "wrist": DEVICES[0]["id"]}
+        with patch("rebot_console.devices.discover_cameras", return_value=DEVICES), patch.object(self.app.cameras, "_capture"):
+            state = self.app.command("configure", config={"cameras": mapping})
+        self.assertEqual(state["camera_config"], mapping)
+        self.assertTrue(state["camera_preview"])
+        self.assertFalse(state["connected"])
+        reloaded = ConsoleApp(self.app.root, run_background=False)
+        try:
+            self.assertEqual(reloaded.camera_config, mapping)
+        finally:
+            reloaded.close()
+
+    def test_preview_stop_releases_cameras_and_keeps_robot_disconnected(self):
+        self.start_camera_preview()
+        state = self.app.command("camera_stop")
+        self.assertFalse(state["camera_preview"])
+        self.assertFalse(self.app.cameras.active)
+        self.assertFalse(state["connected"])
+        self.app.command("connect", mode="mock")
+        with self.assertRaisesRegex(ControlError, "断开"):
+            self.app.command("camera_stop")
+
+    def test_duplicate_camera_device_is_rejected(self):
+        with self.assertRaisesRegex(ControlError, "不同"):
+            self.app.command("configure", config={"cameras": {"front": 0, "wrist": 0}})
 
 
 if __name__ == "__main__":

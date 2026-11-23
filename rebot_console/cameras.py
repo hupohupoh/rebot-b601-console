@@ -7,6 +7,8 @@ import threading
 import time
 import zlib
 
+from .devices import discover_cameras, resolve_camera_source
+
 
 def simulated_png(joints, view="front"):
     width, height = 320, 240
@@ -52,29 +54,42 @@ class CameraHub:
         self.caches = {}
         self.errors = {}
         self.stops = []
+        self.workers = []
         self.generation = 0
         self.lock = threading.Lock()
 
     def start(self, mode, config=None):
         self.close()
+        if self.workers:
+            raise RuntimeError("相机仍在释放，请稍后重试")
         self.mode = mode
         self.active = True
         if mode == "hardware":
+            inventory = discover_cameras() if any(isinstance(value, str) for value in (config or {}).values()) else []
             for name, index in (config or {}).items():
-                if name not in ("front", "wrist") or not isinstance(index, int) or not 0 <= index <= 16:
+                if name not in ("front", "wrist"):
+                    continue
+                try:
+                    index = resolve_camera_source(index, inventory)
+                except ValueError as error:
+                    self.errors[name] = str(error)
                     continue
                 stop = threading.Event()
                 self.stops.append(stop)
-                threading.Thread(target=self._capture, args=(name, index, stop, self.generation), daemon=True).start()
+                worker = threading.Thread(target=self._capture, args=(name, index, stop, self.generation), daemon=True)
+                self.workers.append(worker)
+                worker.start()
 
     def _capture(self, name, index, stop, generation):
         cap = None
         try:
             import cv2
-            cap = cv2.VideoCapture(index)
+            cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             cap.set(cv2.CAP_PROP_FPS, 30)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not cap.isOpened():
                 raise RuntimeError(f"相机 {index} 无法打开")
             while not stop.is_set():
@@ -128,3 +143,6 @@ class CameraHub:
             self.caches = {}
             self.errors = {}
         self.active = False
+        for worker in self.workers:
+            worker.join(timeout=1)
+        self.workers = [worker for worker in self.workers if worker.is_alive()]

@@ -5,6 +5,8 @@
   const stateNames = { disconnected: '未连接', hold: '位置保持', teaching: '手拖示教', replaying: '轨迹回放', fault: '设备故障' };
   const viewNames = { workspace: '工作台', episodes: '演示与回放', dataset: '数据集', settings: '设备设置', guide: '使用指南' };
   let status = null, episodes = [], busy = false, selected = new Set(), reviewId = null, pollBusy = false, heartbeatBusy = false, serviceAvailable = false, currentView = 'workspace', lastError = null, lastRecordingId = null, framesLoading = false, episodeControlState = '', settingsInitialized = false;
+  let cameraDevices = [], cameraDraft = null, deviceScanBusy = false, devicesLoaded = false;
+  const knownCameraNames = new Map();
   const cameraLoading = { front: false, wrist: false };
   const cameraFailed = { front: false, wrist: false };
   const preview = { id: null, total: 0, fps: 20, frame: 0, cameras: [], timer: null, generation: 0 };
@@ -28,6 +30,47 @@
   function setEnabled(id, enabled, reason = '') {
     const element = $(id); element.disabled = !enabled; element.title = enabled ? '' : reason; element.setAttribute('aria-disabled', String(!enabled));
   }
+  function cameraChoice(value) {
+    if (value === undefined || value === null) return '';
+    const match = cameraDevices.find(camera => typeof value === 'number' ? camera.index === value : camera.id === value);
+    return match?.id || (typeof value === 'number' ? `legacy:${value}` : value);
+  }
+  function renderCameraChoices() {
+    for (const role of ['front', 'wrist']) {
+      const select = $(`${role}-index`);
+      select.disabled = busy || Boolean(status?.connected) || !devicesLoaded;
+      if (!devicesLoaded) continue;
+      const value = cameraDraft ? cameraDraft[role] : cameraChoice(status?.camera_config?.[role]);
+      let options = '<option value="">不使用</option>' + cameraDevices.map(camera => `<option value="${escapeHtml(camera.id)}">${escapeHtml(camera.name)} · ${escapeHtml(camera.path)}</option>`).join('');
+      if (value && !cameraDevices.some(camera => camera.id === value)) {
+        const name = knownCameraNames.get(value) || (value.startsWith('legacy:') ? `/dev/video${value.slice(7)}` : '已保存相机');
+        options += `<option value="${escapeHtml(value)}" disabled>${escapeHtml(name)}（未连接）</option>`;
+      }
+      updateMarkup(`${role}-index`, options);
+      if (document.activeElement !== select) select.value = value || '';
+    }
+  }
+  async function refreshDevices() {
+    if (deviceScanBusy) return;
+    deviceScanBusy = true;
+    $('refresh-devices').disabled = true;
+    try {
+      const devices = await api('/api/devices');
+      cameraDevices = Array.isArray(devices.camera_devices) ? devices.camera_devices : [];
+      devicesLoaded = true;
+      cameraDevices.forEach(camera => knownCameraNames.set(camera.id, camera.name));
+      $('device-scan-note').textContent = cameraDevices.length ? `检测到 ${cameraDevices.length} 路相机` : '未检测到 USB 相机';
+      $('serial-summary').textContent = devices.serial?.length ? `串口：${devices.serial.join('、')}` : '未检测到 USB 串口';
+      renderCameraChoices();
+    } catch (error) {
+      devicesLoaded = false;
+      $('device-scan-note').textContent = `检测失败：${errorMessage(error)}`;
+    } finally {
+      deviceScanBusy = false;
+      $('refresh-devices').disabled = false;
+      if (status && serviceAvailable) renderStatus(status);
+    }
+  }
   function showView(name) {
     if (!viewNames[name]) return;
     currentView = name;
@@ -36,6 +79,7 @@
     $('breadcrumb').textContent = viewNames[name];
     history.replaceState(null, '', `#${name}`);
     if (name === 'episodes' || name === 'dataset') refreshEpisodes();
+    if (name === 'settings') refreshDevices();
   }
   function renderStatus(next) {
     const wasRecording = status?.recording;
@@ -43,14 +87,14 @@
     const connected = Boolean(status.connected), recording = status.recording, hardware = status.mode === 'hardware', teaching = status.state === 'teaching', holding = status.state === 'hold', replaying = status.state === 'replaying', available = !busy;
     if (!settingsInitialized) {
       $('settings-task').value = status.task || '';
-      $('front-index').value = status.camera_config?.front ?? 0;
-      $('wrist-index').value = status.camera_config?.wrist ?? 1;
       settingsInitialized = true;
     }
-    $('mode-badge').textContent = hardware ? '实机' : '模拟';
+    renderCameraChoices();
+    const cameraPreview = Boolean(status.camera_preview);
+    $('mode-badge').textContent = cameraPreview ? '相机预览' : hardware ? '实机' : '模拟';
     $('mode-badge').className = `badge ${hardware ? 'hardware' : 'mock'}`;
     $('connection').className = `connection ${connected ? 'online' : ''}`;
-    $('connection').replaceChildren(Object.assign(document.createElement('i'), {}), document.createTextNode(connected ? '设备已连接' : '设备未连接'));
+    $('connection').replaceChildren(Object.assign(document.createElement('i'), {}), document.createTextNode(connected ? '设备已连接' : cameraPreview ? '机械臂未连接' : '设备未连接'));
     $('mode-note').hidden = !hardware;
     $('mode-note').innerHTML = hardware ? '<span>实机控制已启用，请确认工作空间。</span><button class="text-button" data-go="settings">设备设置 ↗</button>' : '';
     $('record-indicator').hidden = !recording;
@@ -63,8 +107,11 @@
     $('mode-select').disabled = connected || busy;
     const hardwareMissing = status.hardware?.missing || [];
     const selectedHardware = $('mode-select').value === 'hardware';
-    const connectReason = selectedHardware && !status.hardware?.ready ? `实机未就绪：${hardwareMissing.join('、') || '请检查设备设置'}` : connected ? '设备已连接' : '';
-    setEnabled('connect-button', available && !connected && (!selectedHardware || Boolean(status.hardware?.ready)), connectReason || '正在处理请求');
+    const connectReason = cameraPreview ? '请先关闭相机预览' : selectedHardware && !status.hardware?.ready ? `实机未就绪：${hardwareMissing.join('、') || '请检查设备设置'}` : connected ? '设备已连接' : '';
+    setEnabled('connect-button', available && !connected && !cameraPreview && (!selectedHardware || Boolean(status.hardware?.ready)), connectReason || '正在处理请求');
+    $('camera-preview-button').textContent = cameraPreview ? '关闭预览' : '连接相机';
+    $('camera-preview-button').dataset.action = cameraPreview ? 'camera_stop' : 'camera_preview';
+    setEnabled('camera-preview-button', available && !connected && !recording, '请先断开机械臂');
     setEnabled('disconnect-button', available && connected && !recording, recording ? '请先结束录制，再断开设备' : '请先连接设备');
     setEnabled('stop-button', serviceAvailable && connected, '请先连接设备');
     setEnabled('teach-button', available && connected && holding && !recording, !connected ? '请先连接设备' : teaching ? '当前已在手拖示教' : replaying ? '请先停止回放并保持' : recording ? '请先结束录制' : '请先切换到位置保持');
@@ -101,14 +148,14 @@
     const recordReason = !connected ? '请先连接设备' : !teaching && !recording ? '请先进入手拖示教' : taskMissing && !recording ? '请填写任务' : '正在处理请求';
     setEnabled('record-button', available && (Boolean(recording) || (connected && teaching && !taskMissing)), recordReason);
     $('record-help').textContent = recording ? '结束录制不停止运动。' : available && connected && teaching && !taskMissing ? '' : recordReason;
-    setEnabled('demo-button', available && !recording && !replaying && !hardware, recording ? '请先结束当前录制' : hardware ? '请先切换并连接模拟设备' : '请先结束当前操作');
+    setEnabled('demo-button', available && !cameraPreview && !recording && !replaying && !hardware, cameraPreview ? '请先关闭相机预览' : recording ? '请先结束当前录制' : hardware ? '请先切换并连接模拟设备' : '请先结束当前操作');
     $('demo-button').hidden = hardware;
     $('demo-button').title = $('demo-button').disabled ? $('demo-button').title : '自动连接模拟控制器、录制 6 秒合成轨迹并保存待审查演示';
     $('hardware-ready').textContent = status.hardware?.ready ? '待实机验收' : '实机未就绪';
     $('hardware-ready').className = `badge ${status.hardware?.ready ? 'good' : 'neutral'}`;
     $('hardware-missing').innerHTML = hardwareMissing.length ? `<ul>${hardwareMissing.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<p>配置齐全，待实机验收。</p>';
-    setEnabled('configure-button', available && !connected, connected ? '请先断开设备，再应用配置' : '正在处理请求');
-    $('configure-help').textContent = connected ? '请先断开设备。' : '保存后请连接检查画面。';
+    setEnabled('configure-button', available && !connected && devicesLoaded, connected ? '请先断开机械臂' : !devicesLoaded ? '请先检测设备' : '正在处理请求');
+    $('configure-help').textContent = connected ? '请先断开机械臂。' : cameraPreview ? '保存后更新画面。' : '保存后点击“连接相机”。';
     const step = recording ? 3 : teaching ? 2 : connected ? 2 : 1;
     document.querySelectorAll('[data-step]').forEach(el => { const n = Number(el.dataset.step); el.classList.toggle('current', n === step); el.classList.toggle('done', n < step); });
     let cameraCount = 0;
@@ -118,7 +165,7 @@
       $(`${camera}-label`).textContent = ready ? '在线' : '未连接';
       $(`camera-${camera}`).classList.toggle('simulated-image', simulated);
       $(`source-${camera}`).textContent = ready ? simulated ? '模拟' : '实机' : '无信号';
-      $(`${camera}-health`).textContent = ready && cameraFailed[camera] ? '图像读取失败' : '';
+      $(`${camera}-health`).textContent = info.error || (ready && cameraFailed[camera] ? '图像读取失败' : '');
       if (!ready) { $(`camera-${camera}`).hidden = true; $(`placeholder-${camera}`).hidden = false; }
     }
     $('camera-summary').textContent = `${cameraCount} / 2 路已连接`;
@@ -340,16 +387,21 @@
   $('gripper-value').addEventListener('input', event => { $('gripper-output').textContent = fixed(event.target.value); });
   $('gripper-value').addEventListener('change', event => command('gripper', { value: Number(event.target.value) }));
   $('refresh-episodes').addEventListener('click', refreshEpisodes);
+  $('refresh-devices').addEventListener('click', refreshDevices);
+  for (const role of ['front', 'wrist']) $(`${role}-index`).addEventListener('change', () => {
+    cameraDraft = { front: $('front-index').value, wrist: $('wrist-index').value };
+  });
   $('dataset-list').addEventListener('change', event => { const id = event.target.dataset.episode; if (id) { if (event.target.checked) selected.add(id); else selected.delete(id); rendered.set('dataset-list-signature', datasetSignature()); renderExportControls(); } });
   $('select-reviewed').addEventListener('click', () => { selected = new Set(episodes.filter(ep => isReviewed(ep) && isSuccessful(ep)).map(ep => ep.id)); renderEpisodes(); });
   $('export-button').addEventListener('click', () => command('export', { ids: [...selected], split: $('split-select').value }));
-  $('configure-button').addEventListener('click', () => {
-    const front = Number($('front-index').value), wrist = Number($('wrist-index').value);
-    if (!Number.isInteger(front) || front < 0 || front > 16 || !Number.isInteger(wrist) || wrist < 0 || wrist > 16) { notify('相机索引必须是 0–16 的整数。'); return; }
-    if (front === wrist) { notify('前视与腕部相机需要使用不同的设备索引。'); return; }
+  $('configure-button').addEventListener('click', async () => {
+    const front = $('front-index').value, wrist = $('wrist-index').value;
+    if ([front, wrist].some(value => value && !cameraDevices.some(camera => camera.id === value))) { notify('所选相机未连接，请刷新设备。'); return; }
+    if (front && front === wrist) { notify('前视和腕部请选择不同的相机。'); return; }
     if (!$('settings-task').value.trim()) { notify('请填写默认任务描述，再保存采集配置。'); return; }
-    const config = { task: $('settings-task').value.trim(), cameras: { front, wrist } };
-    command('configure', { config });
+    const cameras = Object.fromEntries(Object.entries({ front, wrist }).filter(([, value]) => value));
+    const config = { task: $('settings-task').value.trim(), cameras };
+    if (await command('configure', { config })) { cameraDraft = null; renderCameraChoices(); }
   });
   $('close-review').addEventListener('click', () => $('review-dialog').close());
   $('review-dialog').addEventListener('close', () => { pausePreview(); preview.generation++; });
@@ -392,9 +444,10 @@
   document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value').forEach(el => { el.disabled = true; el.title = '等待本地服务状态'; });
   renderEpisodes();
   showView(location.hash.slice(1) || 'workspace');
-  pollStatus(); refreshEpisodes();
+  pollStatus(); refreshEpisodes(); refreshDevices();
   setInterval(pollStatus, 750);
   setInterval(heartbeat, 1000);
   setInterval(refreshCameras, 300);
   setInterval(() => { if (currentView === 'episodes' || currentView === 'dataset') refreshEpisodes(); }, 4000);
+  setInterval(() => { if (currentView === 'settings') refreshDevices(); }, 5000);
 })();

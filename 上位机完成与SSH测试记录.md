@@ -129,3 +129,34 @@ SDK 工作进程在假 SDK 上验证了协议、映射、限幅、目标保持�
 已通过 SSH 同步三份前端文件并核对 SHA256；JavaScript 语法检查通过。浏览器验证页面导航、双路审查画面与质量结果；390px 页面无横向溢出，停止按钮可见，无 JavaScript 异常。
 
 ![黑白蓝界面](./artifacts/console-monochrome.png)
+
+## Type-C 拓展坞与自动检测更新（2026-11-23）
+
+本次设备均已通过同一拓展坞识别：IR-Camera（090c:337c）、USB Camera（0bda:5844）、达妙 DM-USB2CANFD-S（34b7:6877）。Type-C 当前为 host，未修改系统 USB 角色配置。用户确认机械臂已接 CAN 并上电；软件没有使能机械臂。
+
+### 相机分配
+
+设备设置自动扫描 V4L2 视频采集节点，过滤元数据节点。前视和腕部改为名称下拉框，支持“不使用”。名称后显示当前 video 节点，保存 by-id 稳定身份，缺失设备不自动替换。设置页每 5 秒刷新，支持手动刷新；独立预览中保存分配会直接更新画面。
+
+保留用户此前选择：前视 IR-Camera，腕部 USB Camera。本次插拔后对应 video0、video2，与此前编号相反；保存稳定身份后不依赖这两个编号。
+
+已验证：
+
+- 浏览器实际下拉选择、保存、两路互换、只使用一路，然后恢复用户选择。
+- 重启服务后相机分配保持；相机预览不会连接机械臂或开放关节/夹爪/录制。
+- 两路各连续获取 20 次 JPEG 样本，均为 640×480，各 20 个不同图像散列；期间设备扫描始终返回两只相机。
+- 两路取流和调试器同时挂在拓展坞上，USB 设备均保持可见。
+- 本机和 Nano 均 67 项软件测试通过；JavaScript 语法检查通过，pip check 无损坏依赖。
+- 390px 设置页无横向溢出。未上传真实相机画面。
+
+相机测试 JSON：`/home/isaac/rebot_console_data/hub-camera-test-report.json`。
+
+### 达妙调试器测试结果与边界
+
+通过 USB 枚举、cdc_acm 驱动、dialout 读写权限和串口只读打开测试。为 USB 专用接口增加仅匹配 34b7:6877 的 plugdev 权限规则：`/etc/udev/rules.d/70-rebot-damiao-usb.rules`。
+
+从厂商 [DM Device SDK](https://github.com/dmBots/dm-device-sdk/tree/36a8b3971dc35608701d128f353a32cad3ee6cdb) 获取 v1.1.0 ARM64 库，校验 Git blob 与 SHA256，放在 `/home/isaac/rebot_console_data/diagnostics/dm-device-v1.1.0/`，没有升级或替换原有 Python 包。库 SHA256：`4a73c8ec7d64342f0d0a1156d5102f519c5f176fb23696740f254fe6492c3f2a`。
+
+SDK 能枚举一台单通道适配器并打开，但读取结果异常：版本字节为 `41 55 53 02`，查询通道 0 却返回通道 10、CAN 波特率 0 等异常值。关闭设备时出现 `free(): invalid next size (fast)`。使用厂商同版头文件编译原生 C++ 再现同样问题，且通道输出缓冲区保护字节未被改写；不能据此认定具体固件故障，也不能把异常参数用于控制。
+
+没有调用 CAN 帧发送、CAN 通道使能、波特率设置、寄存器写入、电机使能、归零或运动接口。电机 CAN 回包没有通过验证。后续需匹配该型号的 SDK/固件接口并解决原生库异常，再继续只读电机查询；此次没有刷写固件。

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from .cameras import CameraHub
+from .devices import validate_camera_config
 from .control import ControlError, HardwareControl, MockControl, finite_vector, hardware_preflight
 from .storage import EpisodeStore
 
@@ -190,6 +191,10 @@ class ConsoleApp:
                     self.control.heartbeat()
                 return self.status()
             self.last_error = None
+            preview_active = (self.cameras.active and self.cameras.mode == "hardware"
+                              and not self.control.snapshot().get("connected"))
+            if preview_active and action in ("connect", "demo"):
+                raise ControlError("请先关闭相机预览")
             if action == "connect":
                 if self.recording:
                     raise ControlError("当前片段尚未结束，不能重连或切换数据来源")
@@ -213,6 +218,15 @@ class ConsoleApp:
                 self.mode = mode
                 self.last_heartbeat = time.monotonic()
                 self.cameras.start(mode, self.camera_config)
+            elif action in ("camera_preview", "camera_stop"):
+                if self.recording or self.control.snapshot().get("connected"):
+                    raise ControlError("请先断开机械臂，再使用独立相机预览")
+                if action == "camera_preview":
+                    if not self.camera_config:
+                        raise ControlError("请先在设备设置中配置相机编号")
+                    self.cameras.start("hardware", self.camera_config)
+                else:
+                    self.cameras.close()
             elif action == "disconnect":
                 if self.recording:
                     raise ControlError("请先结束录制")
@@ -302,15 +316,20 @@ class ConsoleApp:
                 config = payload.get("config")
                 if not isinstance(config, dict):
                     raise ControlError("设置格式无效")
-                cameras = config.get("cameras", {})
-                if not isinstance(cameras, dict) or any(k not in ("front", "wrist") or
-                    isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 16 for k, v in cameras.items()):
-                    raise ControlError("相机编号应为 0–16 的整数")
+                try:
+                    cameras = validate_camera_config(config.get("cameras", {}))
+                except ValueError as error:
+                    raise ControlError(str(error)) from error
                 task = str(config.get("task", self.task)).strip()
                 if not task or len(task) > 500:
                     raise ControlError("任务描述长度应为 1–500 字符")
                 self.camera_config, self.task = cameras, task
                 (self.root / "settings.json").write_text(json.dumps({"task": task, "cameras": cameras}, ensure_ascii=False), encoding="utf-8")
+                if preview_active:
+                    if cameras:
+                        self.cameras.start("hardware", cameras)
+                    else:
+                        self.cameras.close()
             else:
                 raise ControlError("未知操作")
             return self.status()
@@ -325,6 +344,7 @@ class ConsoleApp:
             hardware = hardware_preflight(self.hardware_config_path, self.allow_hardware)
             hardware.pop("config", None)
             return {**snapshot, "mode": self.mode, "recording": recording,
+                    "camera_preview": self.cameras.active and self.cameras.mode == "hardware" and not snapshot.get("connected"),
                     "cameras": self.cameras.status(), "camera_config": self.camera_config,
                     "episodes_count": len(self.store.list()), "notices": self.notices[-5:],
                     "hardware": hardware, "last_error": self.last_error,

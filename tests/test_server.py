@@ -4,6 +4,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 from rebot_console.app import ConsoleApp
 from rebot_console.server import make_server
@@ -75,6 +76,14 @@ class ServerTests(unittest.TestCase):
         with urllib.request.urlopen(self.base + f"/api/episodes/{identity}/quality") as response:
             report = json.load(response)["report"]
         self.assertFalse(report["valid"])
+
+    def test_device_scan_includes_named_camera_choices(self):
+        choices = [{"id": "/dev/v4l/by-id/camera", "path": "/dev/video0", "index": 0, "name": "USB Camera"}]
+        with patch("rebot_console.server.discover_cameras", return_value=choices, create=True):
+            with urllib.request.urlopen(self.base + "/api/devices") as response:
+                devices = json.load(response)
+        self.assertEqual(devices.get("camera_devices"), choices)
+        self.assertEqual(devices["cameras"], ["/dev/video0"])
 
 
 if __name__ == "__main__":

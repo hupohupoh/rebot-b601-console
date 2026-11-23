@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .app import ConsoleApp
+from .devices import discover_cameras
 
 
 class ConsoleServer(ThreadingHTTPServer):
@@ -99,9 +100,10 @@ def make_server(app, host="127.0.0.1", port=8765):
                     else:
                         self.send_bytes(frame[0], frame[2])
                 elif path == "/api/devices":
-                    serial = sorted(str(p) for p in Path("/dev").glob("ttyACM*")) if Path("/dev").is_dir() else []
-                    video = sorted(str(p) for p in Path("/dev").glob("video*")) if Path("/dev").is_dir() else []
-                    self.json({"ok": True, "serial": serial, "cameras": video, "hardware": app.status()["hardware"]})
+                    serial = sorted(str(p) for pattern in ("ttyACM*", "ttyUSB*") for p in Path("/dev").glob(pattern))
+                    choices = discover_cameras()
+                    self.json({"ok": True, "serial": serial, "cameras": [camera["path"] for camera in choices],
+                               "camera_devices": choices, "hardware": app.status()["hardware"]})
                 elif path in ("/", "/index.html", "/styles.css", "/app.js"):
                     filename = "index.html" if path == "/" else path.lstrip("/")
                     static = Path(__file__).parent / "static" / filename
