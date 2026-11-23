@@ -1,5 +1,6 @@
 """Read-only feedback from the Jetson's isolated DaMiao SDK environment."""
 import json
+from collections import deque
 import subprocess
 import threading
 import time
@@ -13,6 +14,7 @@ class JointMonitor:
         self.python = Path.home() / "rebot_console_data/diagnostics/dmcan-2.1/venv/bin/python"
         self.process = None
         self.sample = None
+        self.history = deque(maxlen=12)
         self.error = None
         self.lock = threading.Lock()
 
@@ -27,6 +29,7 @@ class JointMonitor:
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     encoding="utf-8", start_new_session=True)
             self.process, self.sample, self.error = proc, None, None
+            self.history.clear()
             threading.Thread(target=self._read, args=(proc,), daemon=True).start()
 
     def _read(self, proc):
@@ -42,6 +45,7 @@ class JointMonitor:
                         self.error, self.sample = packet["error"], None
                     else:
                         self.sample = packet
+                        self.history.append(packet)
         code = proc.wait()
         with self.lock:
             proc.stdin.close()
@@ -70,3 +74,10 @@ class JointMonitor:
                 raise ControlError("调试器仍在释放，请稍后重试") from exc
         with self.lock:
             self.process = self.sample = self.error = None
+
+    def sample_near(self, target, last, tolerance):
+        with self.lock:
+            if not self.process or self.process.poll() is not None or self.error:
+                return None
+            choices = [s for s in self.history if s["sampled"] > last and abs(s["sampled"] - target) <= tolerance]
+            return min(choices, key=lambda s: abs(s["sampled"] - target), default=None)

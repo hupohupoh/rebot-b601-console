@@ -9,6 +9,7 @@
   const knownCameraNames = new Map();
   const cameraLoading = { front: false, wrist: false };
   const cameraFailed = { front: false, wrist: false };
+  const streams = new Map(), previewFps = {};
   const preview = { id: null, total: 0, fps: 20, frame: 0, cameras: [], timer: null, generation: 0 };
   const rendered = new Map();
   const stableSignature = value => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
@@ -181,10 +182,14 @@
       $(`${camera}-label`).textContent = ready ? '在线' : '未连接';
       $(`camera-${camera}`).classList.toggle('simulated-image', simulated);
       $(`source-${camera}`).textContent = ready ? simulated ? '模拟' : '实机' : '无信号';
-      $(`${camera}-health`).textContent = info.error || (ready && cameraFailed[camera] ? '图像读取失败' : '');
+      $(`${camera}-health`).textContent = info.error || (ready && cameraFailed[camera] ? '图像读取失败' :
+        ready && !simulated ? `720p · 采集 ${fixed(info.capture_fps, 1)} fps · 预览 ${fixed(previewFps[camera], 1)} fps` : '');
       if (!ready) { $(`camera-${camera}`).hidden = true; $(`placeholder-${camera}`).hidden = false; }
     }
     $('camera-summary').textContent = `${cameraCount} / 2 路已连接`;
+    $('capture-test').hidden = !(reading && cameraPreview && cameraCount === 2);
+    setEnabled('capture-test', !busy && Boolean(monitor.angles) && status.capture_test?.state !== 'running', '等待读取完成');
+    $('trial-status').textContent = status.capture_test?.message || '';
     $('service-status').textContent = '';
     if (status.last_error && status.last_error !== lastError) { lastError = status.last_error; notify(status.last_error); }
     if (!status.last_error) lastError = null;
@@ -304,15 +309,84 @@
     catch (error) { $('service-status').textContent = `心跳失败：${errorMessage(error)}`; }
     finally { heartbeatBusy = false; }
   }
+  function drawCamera(camera, bitmap) {
+    const canvas = $(`camera-${camera}`);
+    if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+      canvas.width = bitmap.width; canvas.height = bitmap.height;
+    }
+    canvas.getContext('2d', {alpha:false}).drawImage(bitmap, 0, 0);
+    canvas.hidden = false; $(`placeholder-${camera}`).hidden = true;
+    cameraFailed[camera] = false;
+  }
+  async function streamCamera(camera, controller) {
+    const {signal} = controller;
+    let painting = false, count = 0, since = performance.now();
+    async function paint(bytes) {
+      painting = true;
+      let bitmap;
+      try {
+        bitmap = await createImageBitmap(new Blob([bytes], {type:'image/jpeg'}));
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (signal.aborted) return;
+        drawCamera(camera, bitmap);
+        count++;
+        const now = performance.now();
+        if (now - since >= 1500) { previewFps[camera] = count * 1000 / (now - since); count = 0; since = now; }
+      } catch { if (!signal.aborted) cameraFailed[camera] = true; }
+      finally { bitmap?.close(); painting = false; }
+    }
+    try {
+      const response = await fetch(`/api/camera/${camera}/stream`, {signal, cache:'no-store'});
+      if (!response.ok) throw new Error('相机未就绪');
+      const reader = response.body.getReader();
+      let chunk = new Uint8Array();
+      async function take(size) {
+        const result = new Uint8Array(size);
+        for (let pos = 0; pos < size;) {
+          if (!chunk.length) {
+            const next = await reader.read();
+            if (next.done) throw new Error('相机流已结束');
+            chunk = next.value;
+          }
+          const n = Math.min(chunk.length, size - pos);
+          result.set(chunk.subarray(0,n), pos); pos += n; chunk = chunk.subarray(n);
+        }
+        return result;
+      }
+      while (!signal.aborted) {
+        const size = new DataView((await take(4)).buffer).getUint32(0);
+        if (!size || size > 8*1024*1024) throw new Error('图像长度无效');
+        const bytes = await take(size);
+        if (!painting) void paint(bytes);
+      }
+    } catch { if (!signal.aborted) cameraFailed[camera] = true; }
+    finally {
+      controller.abort();
+      streams.delete(camera); delete previewFps[camera];
+    }
+  }
+  async function mockCamera(camera) {
+    cameraLoading[camera] = true;
+    let bitmap;
+    try {
+      const response = await fetch(`/api/camera/${camera}`, {cache:'no-store'});
+      if (!response.ok) throw new Error();
+      bitmap = await createImageBitmap(await response.blob());
+      if (status?.cameras?.[camera]?.simulated && status?.cameras?.[camera]?.connected) drawCamera(camera, bitmap);
+    } catch { cameraFailed[camera] = true; }
+    finally { bitmap?.close(); cameraLoading[camera] = false; }
+  }
   function refreshCameras() {
-    if (!serviceAvailable || document.hidden || currentView !== 'workspace') return;
+    const visible = serviceAvailable && !document.hidden && currentView === 'workspace';
     for (const camera of ['front', 'wrist']) {
-      if (!status?.cameras?.[camera]?.connected || cameraLoading[camera]) continue;
-      cameraLoading[camera] = true;
-      const image = $(`camera-${camera}`);
-      image.onload = () => { cameraLoading[camera] = false; cameraFailed[camera] = false; image.hidden = false; $(`placeholder-${camera}`).hidden = true; };
-      image.onerror = () => { cameraLoading[camera] = false; cameraFailed[camera] = true; image.hidden = true; $(`placeholder-${camera}`).hidden = false; $(`${camera}-health`).textContent = '图像读取失败'; };
-      image.src = `/api/camera/${camera}?t=${Date.now()}`;
+      const info = status?.cameras?.[camera], ready = visible && info?.connected;
+      if (!ready || info.simulated) streams.get(camera)?.abort();
+      if (!ready) continue;
+      if (info.simulated) { if (!cameraLoading[camera]) void mockCamera(camera); }
+      else if (!streams.has(camera)) {
+        const controller = new AbortController(); streams.set(camera, controller);
+        void streamCamera(camera, controller);
+      }
     }
   }
   function actionPayload(action) {

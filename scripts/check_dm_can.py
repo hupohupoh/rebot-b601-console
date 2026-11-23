@@ -70,7 +70,7 @@ def stream_angles(device, replies):
             stamps.append(stamp)
         previous = stamps
         print(json.dumps(dict(angles=angles, stamps=stamps, sampled=started)), flush=True)
-        select.select([sys.stdin], [], [], max(0, 0.1 - (time.monotonic() - started)))
+        select.select([sys.stdin], [], [], max(0, 0.02 - (time.monotonic() - started)))
 
 
 def check(device, read):

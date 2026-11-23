@@ -6,9 +6,10 @@ import threading
 import time
 from pathlib import Path
 
-from .cameras import CameraHub
+from .cameras import CameraHub, FPS
 from .devices import validate_camera_config
 from .joint_monitor import JointMonitor
+from .capture_trial import capture_trial
 from .control import ControlError, HardwareControl, MockControl, finite_vector, hardware_preflight
 from .storage import EpisodeStore
 
@@ -29,9 +30,10 @@ class ConsoleApp:
         self.joint_monitor = JointMonitor()
         self.recording = None
         self.last_heartbeat = time.monotonic()
-        self.record_fps = 20
+        self.record_fps = FPS
         self.last_error = None
         self.export_result = None
+        self.trial_result = None
         self.notices = []
         self.task = DEFAULT_TASK
         self.camera_config = {}
@@ -123,14 +125,20 @@ class ConsoleApp:
                 recording["origin"] = now
             images, camera_timestamps = {}, {}
             for name in recording["camera_names"]:
-                result = self.cameras.frame(name, snapshot["joints"])
+                if self.mode == "hardware":
+                    target = recording["origin"] + recording["frames"] / self.record_fps
+                    last = recording["previous_capture"].get(name, 0)
+                    result = self.cameras.record_frame(name, target, last)
+                else:
+                    result = self.cameras.frame(name, snapshot["joints"])
                 if result is None:
                     raise ControlError(f"{name} 相机没有有效图像，录制已终止")
                 payload, captured_at, _ = result
-                if abs(captured_at - now) > 1 / self.record_fps:
+                if abs(captured_at - (sample_time if self.mode == "hardware" else now)) > 1 / self.record_fps:
                     raise ControlError(f"{name} 相机与关节时序相差超过一帧")
                 images[name] = payload
                 camera_timestamps[name] = captured_at - recording["origin"]
+                recording["previous_capture"][name] = captured_at
             frame = {"timestamp": recording["frames"] / self.record_fps,
                      "source_timestamp": now - recording["origin"],
                      "state": snapshot["joints"],
@@ -165,11 +173,13 @@ class ConsoleApp:
                                            "camera_names": names,
                                            "units": "six_model_rad_gripper_0_closed_1_open"})
         self.recording = {"id": episode_id, "frames": 0, "started": time.monotonic(),
-                          "origin": None, "camera_names": names, "auto_stop": auto_stop}
+                          "origin": None, "camera_names": names, "previous_capture": {}, "auto_stop": auto_stop}
         self.task = task
 
     def _recording_cameras(self):
         names = [name for name, info in self.cameras.status().items() if info["connected"]]
+        if self.mode == "hardware" and set(names) != set(self.camera_config):
+            raise ControlError("请等待所有已配置的相机上线")
         if not names:
             raise ControlError("尚无有效相机，不能录制训练数据")
         return names
@@ -193,6 +203,18 @@ class ConsoleApp:
                     self.control.heartbeat()
                 return self.status()
             self.last_error = None
+            if action == "capture_test":
+                if self.trial_result and self.trial_result["state"] == "running":
+                    raise ControlError("正在试采")
+                if (self.control.snapshot()["connected"] or self.recording or self.cameras.mode != "hardware"
+                        or not all(c["connected"] for c in self.cameras.status().values())
+                        or not self.joint_monitor.snapshot()["angles"]):
+                    raise ControlError("试采需要两路实机画面和只读关节反馈")
+                self.trial_result = {"state": "running", "message": "正在试采 10 秒"}
+                threading.Thread(target=self._trial, daemon=True).start()
+                return self.status()
+            if self.trial_result and self.trial_result["state"] == "running" and action in ("configure", "connect", "demo", "camera_preview"):
+                raise ControlError("请等待试采结束")
             preview_active = (self.cameras.active and self.cameras.mode == "hardware"
                               and not self.control.snapshot().get("connected"))
             if action in ("connect", "demo") and self.joint_monitor.snapshot()["active"]:
@@ -355,11 +377,21 @@ class ConsoleApp:
             hardware.pop("config", None)
             return {**snapshot, "mode": self.mode, "recording": recording,
                     "joint_preview": self.joint_monitor.snapshot(),
+                    "capture_test": self.trial_result,
                     "camera_preview": self.cameras.active and self.cameras.mode == "hardware" and not snapshot.get("connected"),
                     "cameras": self.cameras.status(), "camera_config": self.camera_config,
                     "episodes_count": len(self.store.list()), "notices": self.notices[-5:],
                     "hardware": hardware, "last_error": self.last_error,
                     "export_result": self.export_result, "record_fps": self.record_fps, "task": self.task}
+
+    def _trial(self):
+        try:
+            path = capture_trial(self.root, self.cameras, self.joint_monitor)
+            result = {"state": "done", "message": "试采已保存 · 300 帧", "path": str(path)}
+        except Exception as exc:
+            result = {"state": "error", "message": f"试采中断：{exc}"}
+        with self.lock:
+            self.trial_result = result
 
     def close(self):
         self.stop.set()

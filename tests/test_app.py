@@ -37,6 +37,12 @@ class ConsoleAppTests(unittest.TestCase):
         with self.assertRaises(ControlError):
             self.app.command("joint_preview")
 
+    def test_real_capture_trial_rejects_mock_camera_inputs(self):
+        self.app.command("connect", mode="mock")
+        with self.assertRaises(ControlError):
+            self.app.command("capture_test")
+        self.assertIsNone(self.app.status()["capture_test"])
+
     def test_record_requires_teaching_and_stop_keeps_control(self):
         with self.assertRaises(ControlError):
             self.app.command("record_start", task="放入托盘")

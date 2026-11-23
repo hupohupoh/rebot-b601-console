@@ -6,6 +6,15 @@ from rebot_console.cameras import CameraHub
 
 
 class CameraLifecycleTests(unittest.TestCase):
+    def test_recording_never_reuses_a_capture(self):
+        hub = CameraHub()
+        hub.mode, hub.active = "hardware", True
+        stamp = time.monotonic()
+        frame = (b"jpeg", stamp, "image/jpeg")
+        hub.publish("front", frame, hub.generation)
+        self.assertEqual(hub.record_frame("front", stamp, 0), frame)
+        self.assertIsNone(hub.record_frame("front", stamp, stamp))
+
     def test_close_waits_for_capture_device_release(self):
         camera = CameraHub()
         started, released = threading.Event(), threading.Event()

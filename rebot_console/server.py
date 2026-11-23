@@ -6,6 +6,7 @@ import hmac
 import json
 import mimetypes
 import secrets
+import struct
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -92,6 +93,26 @@ def make_server(app, host="127.0.0.1", port=8765):
                         self.send_bytes(image, content_type)
                     else:
                         self.json({"ok": False, "error": "页面不存在"}, 404)
+                elif path in ("/api/camera/front/stream", "/api/camera/wrist/stream"):
+                    hub = app.cameras
+                    name = path.split("/")[3]
+                    generation = hub.generation
+                    if not hub.active or hub.mode != "hardware":
+                        self.json({"ok": False, "error": "实机相机未连接"}, 404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    last = 0
+                    try:
+                        self.connection.settimeout(2)
+                        while (frame := hub.next_preview(name, last, generation)) is not None:
+                            payload, last, _ = frame
+                            self.wfile.write(struct.pack(">I", len(payload)) + payload)
+                    except (TimeoutError, ConnectionError):
+                        pass
                 elif path in ("/api/camera/front", "/api/camera/wrist"):
                     name = path.rsplit("/", 1)[-1]
                     frame = app.cameras.frame(name, app.status()["joints"])
