@@ -17,6 +17,26 @@ class ConsoleAppTests(unittest.TestCase):
         self.app.close()
         self.temp.cleanup()
 
+    def test_joint_monitor_has_no_control_authority(self):
+        with patch.object(self.app, "joint_monitor") as monitor:
+            monitor.snapshot.return_value = {"active": True, "angles": [0.2] * 7}
+            state = self.app.command("joint_preview")
+            monitor.start.assert_called_once()
+            self.assertFalse(state["connected"])
+            self.assertFalse(state["feedback_valid"])
+            self.assertIsNone(state["recording"])
+            self.assertEqual(state["joint_preview"]["angles"], [0.2] * 7)
+            for action in ("connect", "demo", "record_start"):
+                with self.assertRaises(ControlError):
+                    self.app.command(action)
+            self.app.command("joint_stop")
+            monitor.stop.assert_called_once()
+
+    def test_connected_controller_excludes_joint_monitor(self):
+        self.app.command("connect", mode="mock")
+        with self.assertRaises(ControlError):
+            self.app.command("joint_preview")
+
     def test_record_requires_teaching_and_stop_keeps_control(self):
         with self.assertRaises(ControlError):
             self.app.command("record_start", task="放入托盘")

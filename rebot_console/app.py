@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .cameras import CameraHub
 from .devices import validate_camera_config
+from .joint_monitor import JointMonitor
 from .control import ControlError, HardwareControl, MockControl, finite_vector, hardware_preflight
 from .storage import EpisodeStore
 
@@ -25,6 +26,7 @@ class ConsoleApp:
         self.mode = "mock"
         self.control = MockControl()
         self.cameras = CameraHub()
+        self.joint_monitor = JointMonitor()
         self.recording = None
         self.last_heartbeat = time.monotonic()
         self.record_fps = 20
@@ -193,6 +195,8 @@ class ConsoleApp:
             self.last_error = None
             preview_active = (self.cameras.active and self.cameras.mode == "hardware"
                               and not self.control.snapshot().get("connected"))
+            if action in ("connect", "demo") and self.joint_monitor.snapshot()["active"]:
+                raise ControlError("请先关闭关节反馈")
             if preview_active and action in ("connect", "demo"):
                 raise ControlError("请先关闭相机预览")
             if action == "connect":
@@ -218,6 +222,12 @@ class ConsoleApp:
                 self.mode = mode
                 self.last_heartbeat = time.monotonic()
                 self.cameras.start(mode, self.camera_config)
+            elif action == "joint_preview":
+                if self.recording or self.control.snapshot().get("connected"):
+                    raise ControlError("请先断开控制连接")
+                self.joint_monitor.start()
+            elif action == "joint_stop":
+                self.joint_monitor.stop()
             elif action in ("camera_preview", "camera_stop"):
                 if self.recording or self.control.snapshot().get("connected"):
                     raise ControlError("请先断开机械臂，再使用独立相机预览")
@@ -344,6 +354,7 @@ class ConsoleApp:
             hardware = hardware_preflight(self.hardware_config_path, self.allow_hardware)
             hardware.pop("config", None)
             return {**snapshot, "mode": self.mode, "recording": recording,
+                    "joint_preview": self.joint_monitor.snapshot(),
                     "camera_preview": self.cameras.active and self.cameras.mode == "hardware" and not snapshot.get("connected"),
                     "cameras": self.cameras.status(), "camera_config": self.camera_config,
                     "episodes_count": len(self.store.list()), "notices": self.notices[-5:],
@@ -357,4 +368,5 @@ class ConsoleApp:
         with self.lock:
             self._abort_recording("服务结束，录制未正常完成")
             self.control.close()
+            self.joint_monitor.stop()
             self.cameras.close()

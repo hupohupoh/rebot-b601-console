@@ -20,7 +20,7 @@
   function errorMessage(error) { return error instanceof Error ? error.message : String(error); }
   async function api(path, body) {
     let response;
-    try { response = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Rebot-Token': token }, body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' }); }
+    try { response = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Rebot-Token': token }, body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store', signal: path === '/api/status' ? AbortSignal.timeout(2000) : undefined }); }
     catch { throw new Error('无法连接本地服务。请检查服务进程和 SSH 端口转发。'); }
     let data;
     try { data = await response.json(); } catch { throw new Error(`服务响应异常（HTTP ${response.status}），请检查服务日志。`); }
@@ -91,10 +91,11 @@
     }
     renderCameraChoices();
     const cameraPreview = Boolean(status.camera_preview);
-    $('mode-badge').textContent = cameraPreview ? '相机预览' : hardware ? '实机' : '模拟';
+    const monitor = status.joint_preview || {}, reading = !connected && Boolean(monitor.active);
+    $('mode-badge').textContent = reading ? '实机只读' : cameraPreview ? '相机预览' : hardware ? '实机' : '模拟';
     $('mode-badge').className = `badge ${hardware ? 'hardware' : 'mock'}`;
     $('connection').className = `connection ${connected ? 'online' : ''}`;
-    $('connection').replaceChildren(Object.assign(document.createElement('i'), {}), document.createTextNode(connected ? '设备已连接' : cameraPreview ? '机械臂未连接' : '设备未连接'));
+    $('connection').replaceChildren(Object.assign(document.createElement('i'), {}), document.createTextNode(connected ? '设备已连接' : reading ? '运动控制已断开' : cameraPreview ? '机械臂未连接' : '设备未连接'));
     $('mode-note').hidden = !hardware;
     $('mode-note').innerHTML = hardware ? '<span>实机控制已启用，请确认工作空间。</span><button class="text-button" data-go="settings">设备设置 ↗</button>' : '';
     $('record-indicator').hidden = !recording;
@@ -108,7 +109,7 @@
     const hardwareMissing = status.hardware?.missing || [];
     const selectedHardware = $('mode-select').value === 'hardware';
     const connectReason = cameraPreview ? '请先关闭相机预览' : selectedHardware && !status.hardware?.ready ? `实机未就绪：${hardwareMissing.join('、') || '请检查设备设置'}` : connected ? '设备已连接' : '';
-    setEnabled('connect-button', available && !connected && !cameraPreview && (!selectedHardware || Boolean(status.hardware?.ready)), connectReason || '正在处理请求');
+    setEnabled('connect-button', available && !connected && !reading && !cameraPreview && (!selectedHardware || Boolean(status.hardware?.ready)), reading ? '请先关闭关节反馈' : connectReason || '正在处理请求');
     $('camera-preview-button').textContent = cameraPreview ? '关闭预览' : '连接相机';
     $('camera-preview-button').dataset.action = cameraPreview ? 'camera_stop' : 'camera_preview';
     setEnabled('camera-preview-button', available && !connected && !recording, '请先断开机械臂');
@@ -123,10 +124,25 @@
     if (document.activeElement !== $('gripper-value') && Number.isFinite(status.gripper_target)) $('gripper-value').value = status.gripper_target;
     $('gripper-output').textContent = fixed(status.gripper_target);
     $('gripper-help').textContent = connected && !gripperReady ? '当前状态不可调节夹爪。' : '';
-    $('feedback-badge').textContent = status.feedback_valid ? hardware ? '反馈有效' : '模拟反馈' : '无有效反馈';
-    $('feedback-badge').className = `badge ${status.feedback_valid ? 'good' : 'neutral'}`;
-    (status.joints || []).forEach((value, index) => { const el = $(`joint-value-${index}`); if (!el) return; el.textContent = connected ? fixed(value, 3) : '—'; $(`joint-fill-${index}`).style.width = connected && Number.isFinite(value) ? `${index === 6 ? Math.max(0, Math.min(1, value)) * 100 : Math.max(0, Math.min(1, (value + Math.PI) / (2 * Math.PI))) * 100}%` : '0%'; });
-    $('mock-pose-controls').hidden = hardware;
+    const angles = reading ? monitor.angles : connected && status.feedback_valid ? status.joints : null;
+    $('feedback-badge').textContent = reading ? angles ? '实机实时' : monitor.error ? '反馈中断' : '正在连接' : angles ? hardware ? '反馈有效' : '模拟反馈' : '暂无反馈';
+    $('feedback-badge').className = `badge ${angles ? 'good' : 'neutral'}`;
+    $('joint-preview-button').textContent = reading ? '关闭反馈' : '读取关节';
+    $('joint-preview-button').dataset.action = reading ? 'joint_stop' : 'joint_preview';
+    setEnabled('joint-preview-button', available && !connected && !recording, '请先断开控制连接');
+    $('joint-error').textContent = !connected && monitor.error || '';
+    $('joint-error').hidden = !$('joint-error').textContent;
+    $('joint-units').textContent = reading ? '关节与夹爪电机转角 · rad' : '关节角单位 rad · 夹爪 0 闭 / 1 开';
+    $('joint-age').hidden = !reading || !angles;
+    $('joint-age').textContent = reading && angles ? `采样距今 ${monitor.age_ms} ms` : '';
+    $('control-rate').hidden = $('record-rate').hidden = reading;
+    for (let i = 0; i < 7; i++) {
+      const value = angles?.[i];
+      $(`joint-value-${i}`).textContent = Number.isFinite(value) ? fixed(value, 3) : '—';
+      const fraction = i === 6 && !reading ? value : (value + Math.PI) / (2 * Math.PI);
+      $(`joint-fill-${i}`).style.width = Number.isFinite(value) ? `${Math.max(0, Math.min(1, fraction)) * 100}%` : '0%';
+    }
+    $('mock-pose-controls').hidden = hardware || reading;
     for (let index = 0; index < 6; index++) {
       const slider = $(`mock-joint-${index}`);
       slider.disabled = !available || !connected || !teaching || hardware;
@@ -148,7 +164,7 @@
     const recordReason = !connected ? '请先连接设备' : !teaching && !recording ? '请先进入手拖示教' : taskMissing && !recording ? '请填写任务' : '正在处理请求';
     setEnabled('record-button', available && (Boolean(recording) || (connected && teaching && !taskMissing)), recordReason);
     $('record-help').textContent = recording ? '结束录制不停止运动。' : available && connected && teaching && !taskMissing ? '' : recordReason;
-    setEnabled('demo-button', available && !cameraPreview && !recording && !replaying && !hardware, cameraPreview ? '请先关闭相机预览' : recording ? '请先结束当前录制' : hardware ? '请先切换并连接模拟设备' : '请先结束当前操作');
+    setEnabled('demo-button', available && !reading && !cameraPreview && !recording && !replaying && !hardware, reading ? '请先关闭关节反馈' : cameraPreview ? '请先关闭相机预览' : recording ? '请先结束当前录制' : hardware ? '请先切换并连接模拟设备' : '请先结束当前操作');
     $('demo-button').hidden = hardware;
     $('demo-button').title = $('demo-button').disabled ? $('demo-button').title : '自动连接模拟控制器、录制 6 秒合成轨迹并保存待审查演示';
     $('hardware-ready').textContent = status.hardware?.ready ? '待实机验收' : '实机未就绪';
@@ -272,6 +288,10 @@
       serviceAvailable = false;
       $('connection').className = 'connection'; $('connection').innerHTML = '<i></i>服务离线';
       $('service-status').textContent = errorMessage(error);
+      $('feedback-badge').textContent = '服务离线';
+      $('joint-age').hidden = true;
+      document.querySelectorAll('.joint-value').forEach(el => el.textContent = '—');
+      document.querySelectorAll('.joint-fill').forEach(el => el.style.width = '0%');
       document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value, [data-replay], .mock-joint-slider').forEach(el => { el.disabled = true; el.title = '本地服务不可用，请检查服务进程与 SSH 转发'; });
       for (const camera of ['front', 'wrist']) { $(`camera-${camera}`).hidden = true; $(`placeholder-${camera}`).hidden = false; $(`source-${camera}`).textContent = '离线'; }
       $('record-help').textContent = '服务离线，请重连并核对录制状态。';
@@ -445,7 +465,11 @@
   renderEpisodes();
   showView(location.hash.slice(1) || 'workspace');
   pollStatus(); refreshEpisodes(); refreshDevices();
-  setInterval(pollStatus, 750);
+  async function updateStatusLoop() {
+    await pollStatus();
+    setTimeout(updateStatusLoop, status?.joint_preview?.active && currentView === 'workspace' && !document.hidden ? 250 : 750);
+  }
+  setTimeout(updateStatusLoop, 750);
   setInterval(heartbeat, 1000);
   setInterval(refreshCameras, 300);
   setInterval(() => { if (currentView === 'episodes' || currentView === 'dataset') refreshEpisodes(); }, 4000);
