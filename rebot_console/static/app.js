@@ -152,7 +152,7 @@
     const taskMissing = !$('task-input').value.trim();
     const recordReason = !connected ? '请先连接设备' : !teaching && !recording ? '请先进入手拖示教' : taskMissing && !recording ? '请填写任务' : '正在处理请求';
     setEnabled('record-button', available && (Boolean(recording) || (connected && teaching && !taskMissing)), recordReason);
-    $('record-help').textContent = recording ? '结束录制不停止运动。' : available && connected && teaching && !taskMissing ? '' : recordReason;
+    $('record-help').textContent = recording ? (recording.last_keyframe ? `已标记第 ${recording.last_keyframe.frame_index + 1} 帧 · ${fixed(recording.last_keyframe.timestamp, 2)} s` : '空格标记关键帧。') + ' 结束录制不停止运动。' : available && connected && teaching && !taskMissing ? '' : recordReason;
     $('hardware-ready').textContent = status.hardware?.ready ? '待实机验收' : '实机未就绪';
     $('hardware-ready').className = `badge ${status.hardware?.ready ? 'good' : 'neutral'}`;
     $('hardware-missing').innerHTML = hardwareMissing.length ? `<ul>${hardwareMissing.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<p>配置齐全，待实机验收。</p>';
@@ -491,8 +491,14 @@
     else $('review-feedback').textContent = '保存失败，请查看错误提示。';
   });
   document.addEventListener('keydown', event => {
-    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || $('review-dialog').open) return;
+    if (event.ctrlKey || event.altKey || event.metaKey || $('review-dialog').open) return;
     const editing = event.target.closest('input, textarea, select, [contenteditable="true"]');
+    if (event.code === 'Space' && !editing && !event.isComposing && currentView === 'workspace' && status?.recording) {
+      event.preventDefault();
+      if (!event.repeat) command('mark_keyframe', { episode_id: status.recording.id });
+      return;
+    }
+    if (event.repeat) return;
     if (event.key === 'Escape' && !$('stop-button').disabled) { event.preventDefault(); command('hold'); return; }
     if (editing) return;
     const shortcuts = { r: 'record-button', s: 'gripper-open', k: 'gripper-close' }, button = $(shortcuts[event.key.toLowerCase()] || '');

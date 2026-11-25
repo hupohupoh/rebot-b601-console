@@ -281,6 +281,10 @@ class ConsoleApp:
             elif action == "record_start":
                 self._start_recording(payload.get("task", self.task))
                 self.last_heartbeat = time.monotonic()
+            elif action == "mark_keyframe":
+                if not self.recording or payload.get("episode_id") != self.recording["id"]:
+                    raise ControlError("当前片段未在录制")
+                self.recording["last_keyframe"] = self.store.mark_keyframe(self.recording["id"])
             elif action == "record_stop":
                 if not self.recording:
                     raise ControlError("当前没有正在录制的片段")
@@ -372,6 +376,7 @@ class ConsoleApp:
             recording = None
             if self.recording:
                 recording = {"id": self.recording["id"], "frames": self.recording["frames"],
+                             "last_keyframe": self.recording.get("last_keyframe"),
                              "elapsed": round(time.monotonic() - self.recording["started"], 1)}
             hardware = hardware_preflight(self.hardware_config_path, self.allow_hardware)
             hardware.pop("config", None)

@@ -17,6 +17,21 @@ class ConsoleAppTests(unittest.TestCase):
         self.app.close()
         self.temp.cleanup()
 
+    def test_keyframe_survives_stop_and_duplicate_press(self):
+        self.app.command("connect", mode="mock")
+        self.app.command("teach")
+        self.app.command("record_start", task="test")
+        self.app.tick()
+        identity = self.app.recording["id"]
+        for _ in range(2):
+            self.app.command("mark_keyframe", episode_id=identity)
+        self.app.command("record_stop")
+        frame = self.app.store.read_frames(identity)[-1]
+        self.assertEqual(self.app.store.get(identity)["keyframes"],
+                         [{"frame_index": 0, "timestamp": frame["timestamp"]}])
+        with self.assertRaises(ControlError):
+            self.app.command("mark_keyframe", episode_id=identity)
+
     def test_joint_monitor_has_no_control_authority(self):
         with patch.object(self.app, "joint_monitor") as monitor:
             monitor.snapshot.return_value = {"active": True, "angles": [0.2] * 7}

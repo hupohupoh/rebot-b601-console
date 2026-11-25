@@ -173,6 +173,22 @@ class EpisodeStore:
                 os.fsync(file.fileno())
             self._last[identity] = (frame['timestamp'], count+1)
 
+    def mark_keyframe(self, identity):
+        with self._lock:
+            directory = self.episode_path(identity)
+            meta = self.get(identity)
+            if meta["status"] != "recording":
+                raise ValueError("录制已结束")
+            timestamp, count = self._last[identity]
+            if not count:
+                raise ValueError("正在等待第一帧")
+            marker = {"frame_index": count - 1, "timestamp": timestamp}
+            markers = meta.setdefault("keyframes", [])
+            if not markers or markers[-1] != marker:
+                markers.append(marker)
+                self._write_meta(directory, meta)
+            return marker
+
     def finish(self, identity, success=None):
         if success is not None and type(success) is not bool:
             raise ValueError('success 必须是布尔值或 null')
