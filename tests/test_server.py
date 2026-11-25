@@ -41,12 +41,20 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 403)
 
     def test_valid_command_and_status(self):
-        request = urllib.request.Request(self.base + "/api/command", data=b'{"action":"connect","mode":"mock"}',
+        request = urllib.request.Request(self.base + "/api/command", data=b'{"action":"heartbeat"}',
                                          headers={"Content-Type": "application/json", "X-Rebot-Token": self.server.token})
         with urllib.request.urlopen(request) as response:
             result = json.load(response)
         self.assertTrue(result["ok"])
-        self.assertEqual(result["status"]["state"], "hold")
+        self.assertFalse(result["status"]["connected"])
+
+    def test_http_rejects_simulation(self):
+        for payload in ({"action": "demo"}, {"action": "mock_pose"}, {"action": "connect", "mode": "mock"}):
+            request = urllib.request.Request(self.base + "/api/command", data=json.dumps(payload).encode(),
+                                             headers={"Content-Type": "application/json", "X-Rebot-Token": self.server.token})
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(request)
+            self.assertEqual(error.exception.code, 400)
 
     def test_camera_returns_real_png_bytes_in_mock_mode(self):
         self.app.command("connect", mode="mock")

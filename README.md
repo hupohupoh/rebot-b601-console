@@ -1,6 +1,6 @@
 # reBot B601-DM 示教控制台
 
-中文上位机，运行在 Nano 上，在笔记本浏览器操作。提供示教录制、夹爪控制、演示审查、轨迹回放与 LeRobot v3 数据导出。默认是明确标识的模拟模式，不会自动连接或使能电机。
+中文上位机，运行在 Nano 上，在笔记本浏览器操作。提供示教录制、夹爪控制、演示审查、轨迹回放与 LeRobot v3 数据导出。启动后可离线查看页面，实机连接需要手动操作。
 
 ## 打开界面
 
@@ -22,13 +22,7 @@ ssh -N -L 127.0.0.1:18765:127.0.0.1:8765 jetson
 
 ## 第一次使用
 
-1. 点击“模拟一条演示”。系统录制 6 秒合成轨迹和相机画面。
-2. 录制结束，点击“审查这条演示”，选择成功保留或失败剔除。
-3. 在“演示与回放”中选已保留片段。先“停止并保持”，再“回放并采集”。
-4. 回放产生新的待审查片段；成功后再保留。
-5. 在“数据集”中勾选片段，导出 train 或 validation。
-
-模拟导出只进入 `exports/simulation`，带模拟来源信息，不能作为真实机器人训练演示。程序使用实际 LeRobot API 写出并验证数据，不生成伪造的数据集目录。
+打开工作台即可查看布局。连接实际设备后，可以分别打开相机、读取关节反馈，再进行 10 秒试采。夹爪在控制就绪后支持 S 张开、K 闭合。
 
 ## 当前实机状态
 
@@ -107,16 +101,6 @@ Nano 上的软件测试：
 cd /home/isaac/rebot_console
 /home/isaac/rebot_lerobot/.venv/bin/python -m unittest discover -s tests -v
 ```
-
-服务启动后，运行完整模拟 HTTP→录制→回放→LeRobot 导出/加载测试：
-
-```bash
-cd /home/isaac/rebot_console
-/home/isaac/rebot_lerobot/.venv/bin/python scripts/ssh_smoke.py \
-  --report /home/isaac/rebot_console_data/ssh-smoke-report.json
-```
-
-这个测试只运行模拟模式，不连接电机；生成的文件永久标记为模拟。
 
 ## 数据规则
 

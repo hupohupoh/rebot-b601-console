@@ -166,6 +166,8 @@ def make_server(app, host="127.0.0.1", port=8765):
                 if not isinstance(message, dict) or not isinstance(message.get("action"), str):
                     raise ValueError("缺少操作名称")
                 action = message.pop("action")
+                if action in ("demo", "mock_pose") or (action == "connect" and message.get("mode") != "hardware"):
+                    raise ValueError("此控制台仅支持实机操作")
                 self.json({"ok": True, "status": app.command(action, **message)})
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 app.last_error = str(exc)

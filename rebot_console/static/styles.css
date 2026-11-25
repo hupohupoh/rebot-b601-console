@@ -52,3 +52,16 @@ input[type=text],select,textarea,.camera-settings input{background:#fff;color:#2
 .mock-pose-controls,.mock-pose-controls summary{color:#555}.mock-pose-controls p{font-size:10px;color:#777}
 dialog::backdrop{background:#0006}dialog{box-shadow:0 16px 60px #0002}
 @media(max-width:660px){.sidebar{padding-top:13px}.brand{padding-bottom:14px}.topbar{height:48px}h1{font-size:21px}.mode-note{margin-bottom:20px}.camera-grid{gap:8px}.page-heading{margin-bottom:18px}}
+
+.workspace-grid > .telemetry-panel { margin: 0; align-self: start; min-width: 0; }
+.telemetry-panel .joint-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.telemetry-panel .telemetry-footer { flex-wrap: wrap; gap: 6px 12px; }
+.workspace-grid > .control-area {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+@media (max-width: 700px) {
+  .workspace-grid > .control-area { grid-template-columns: 1fr; }
+}

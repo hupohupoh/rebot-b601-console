@@ -7,7 +7,6 @@
   let status = null, episodes = [], busy = false, selected = new Set(), reviewId = null, pollBusy = false, heartbeatBusy = false, serviceAvailable = false, currentView = 'workspace', lastError = null, lastRecordingId = null, framesLoading = false, episodeControlState = '', settingsInitialized = false;
   let cameraDevices = [], cameraDraft = null, deviceScanBusy = false, devicesLoaded = false;
   const knownCameraNames = new Map();
-  const cameraLoading = { front: false, wrist: false };
   const cameraFailed = { front: false, wrist: false };
   const streams = new Map(), previewFps = {};
   const preview = { id: null, total: 0, fps: 20, frame: 0, cameras: [], timer: null, generation: 0 };
@@ -93,8 +92,8 @@
     renderCameraChoices();
     const cameraPreview = Boolean(status.camera_preview);
     const monitor = status.joint_preview || {}, reading = !connected && Boolean(monitor.active);
-    $('mode-badge').textContent = reading ? '实机只读' : cameraPreview ? '相机预览' : hardware ? '实机' : '模拟';
-    $('mode-badge').className = `badge ${hardware ? 'hardware' : 'mock'}`;
+    $('mode-badge').textContent = reading ? '实机只读' : cameraPreview ? '相机预览' : hardware ? '实机' : '离线';
+    $('mode-badge').className = `badge ${hardware ? 'hardware' : 'neutral'}`;
     $('connection').className = `connection ${connected ? 'online' : ''}`;
     $('connection').replaceChildren(Object.assign(document.createElement('i'), {}), document.createTextNode(connected ? '设备已连接' : reading ? '运动控制已断开' : cameraPreview ? '机械臂未连接' : '设备未连接'));
     $('mode-note').hidden = !hardware;
@@ -105,12 +104,9 @@
     $('state-badge').textContent = stateNames[status.state] || status.state || '未知';
     $('state-badge').className = `state-badge ${connected ? 'active' : ''} ${status.state === 'fault' ? 'fault' : ''}`;
     $('control-state').textContent = stateNames[status.state] || '等待连接';
-    if (connected) $('mode-select').value = hardware ? 'hardware' : 'mock';
-    $('mode-select').disabled = connected || busy;
     const hardwareMissing = status.hardware?.missing || [];
-    const selectedHardware = $('mode-select').value === 'hardware';
-    const connectReason = cameraPreview ? '请先关闭相机预览' : selectedHardware && !status.hardware?.ready ? `实机未就绪：${hardwareMissing.join('、') || '请检查设备设置'}` : connected ? '设备已连接' : '';
-    setEnabled('connect-button', available && !connected && !reading && !cameraPreview && (!selectedHardware || Boolean(status.hardware?.ready)), reading ? '请先关闭关节反馈' : connectReason || '正在处理请求');
+    const connectReason = cameraPreview ? '请先关闭相机预览' : !status.hardware?.ready ? `实机未就绪：${hardwareMissing.join('、') || '请检查设备设置'}` : connected ? '设备已连接' : '';
+    setEnabled('connect-button', available && !connected && !reading && !cameraPreview && Boolean(status.hardware?.ready), reading ? '请先关闭关节反馈' : connectReason || '正在处理请求');
     $('camera-preview-button').textContent = cameraPreview ? '关闭预览' : '连接相机';
     $('camera-preview-button').dataset.action = cameraPreview ? 'camera_stop' : 'camera_preview';
     setEnabled('camera-preview-button', available && !connected && !recording, '请先断开机械臂');
@@ -118,7 +114,7 @@
     setEnabled('stop-button', serviceAvailable && connected, '请先连接设备');
     setEnabled('teach-button', available && connected && holding && !recording, !connected ? '请先连接设备' : teaching ? '当前已在手拖示教' : replaying ? '请先停止回放并保持' : recording ? '请先结束录制' : '请先切换到位置保持');
     $('teach-button').innerHTML = teaching ? '<span>⌁</span>示教中' : '<span>⌁</span>进入手拖示教';
-    $('connection-help').textContent = selectedHardware && !status.hardware?.ready ? '实机未就绪，查看设备设置。' : '';
+    $('connection-help').textContent = !status.hardware?.ready ? '实机未就绪，查看设备设置。' : '';
     $('teach-help').textContent = replaying ? '回放中，可停止并保持。' : '';
     const gripperReady = available && connected && (teaching || holding) && status.state !== 'fault';
     for (const id of ['gripper-close', 'gripper-open', 'gripper-value']) setEnabled(id, gripperReady, '请连接设备，并进入保持或手拖示教状态');
@@ -143,14 +139,6 @@
       const fraction = i === 6 && !reading ? value : (value + Math.PI) / (2 * Math.PI);
       $(`joint-fill-${i}`).style.width = Number.isFinite(value) ? `${Math.max(0, Math.min(1, fraction)) * 100}%` : '0%';
     }
-    $('mock-pose-controls').hidden = hardware || reading;
-    for (let index = 0; index < 6; index++) {
-      const slider = $(`mock-joint-${index}`);
-      slider.disabled = !available || !connected || !teaching || hardware;
-      slider.title = slider.disabled ? '请连接模拟设备并进入手拖示教' : '调整模拟关节位置，手动录制期间也可使用';
-      if (document.activeElement !== slider && Number.isFinite(status.joints?.[index])) slider.value = status.joints[index];
-      $(`mock-joint-output-${index}`).textContent = fixed(slider.value);
-    }
     $('control-hz').textContent = connected ? fixed(status.control_hz, 0) : '—';
     $('record-fps').textContent = connected ? fixed(status.record_fps, 0) : '—';
     const elapsed = Math.max(0, Number(recording?.elapsed || 0));
@@ -165,9 +153,6 @@
     const recordReason = !connected ? '请先连接设备' : !teaching && !recording ? '请先进入手拖示教' : taskMissing && !recording ? '请填写任务' : '正在处理请求';
     setEnabled('record-button', available && (Boolean(recording) || (connected && teaching && !taskMissing)), recordReason);
     $('record-help').textContent = recording ? '结束录制不停止运动。' : available && connected && teaching && !taskMissing ? '' : recordReason;
-    setEnabled('demo-button', available && !reading && !cameraPreview && !recording && !replaying && !hardware, reading ? '请先关闭关节反馈' : cameraPreview ? '请先关闭相机预览' : recording ? '请先结束当前录制' : hardware ? '请先切换并连接模拟设备' : '请先结束当前操作');
-    $('demo-button').hidden = hardware;
-    $('demo-button').title = $('demo-button').disabled ? $('demo-button').title : '自动连接模拟控制器、录制 6 秒合成轨迹并保存待审查演示';
     $('hardware-ready').textContent = status.hardware?.ready ? '待实机验收' : '实机未就绪';
     $('hardware-ready').className = `badge ${status.hardware?.ready ? 'good' : 'neutral'}`;
     $('hardware-missing').innerHTML = hardwareMissing.length ? `<ul>${hardwareMissing.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '<p>配置齐全，待实机验收。</p>';
@@ -232,7 +217,7 @@
     const eligibleIds = new Set(episodes.filter(ep => isReviewed(ep) && isSuccessful(ep)).map(ep => ep.id));
     for (const id of selected) if (!eligibleIds.has(id)) selected.delete(id);
     const successful = episodes.filter(ep => isReviewed(ep) && isSuccessful(ep)).length;
-    updateMarkup('episode-summary', [['演示总数', episodes.length, '条'], ['待审查', episodes.filter(ep => !isReviewed(ep)).length, '条'], ['审查成功', successful, '条'], ['模拟数据', episodes.filter(ep => ep.simulation).length, '条']].map(([label, count, unit]) => `<div class="summary-item"><span>${label}</span><strong>${count}<small>${unit}</small></strong></div>`).join(''));
+    updateMarkup('episode-summary', [['演示总数', episodes.length, '条'], ['待审查', episodes.filter(ep => !isReviewed(ep)).length, '条'], ['审查成功', successful, '条']].map(([label, count, unit]) => `<div class="summary-item"><span>${label}</span><strong>${count}<small>${unit}</small></strong></div>`).join(''));
     $('episode-empty').hidden = episodes.length > 0;
     const latest = episodes.find(ep => ep.id === lastRecordingId);
     if ($('review-latest')) {
@@ -266,7 +251,7 @@
   async function refreshEpisodes() {
     if (framesLoading) return;
     framesLoading = true;
-    try { const result = await api('/api/episodes'); episodes = Array.isArray(result.episodes) ? result.episodes : []; renderEpisodes(); }
+    try { const result = await api('/api/episodes'); episodes = Array.isArray(result.episodes) ? result.episodes.filter(ep => ep.simulation !== true) : []; renderEpisodes(); }
     catch (error) { if (currentView === 'episodes' || currentView === 'dataset') notify(errorMessage(error)); }
     finally { framesLoading = false; }
   }
@@ -280,7 +265,6 @@
       if (action === 'review' || action === 'record_stop') await refreshEpisodes();
       if (action === 'export') { if (result.result) renderExportResult(result.result); else if (result.export_result) renderExportResult(result.export_result); }
       if (action === 'configure') notify('配置已保存。', true);
-      if (action === 'demo') notify('模拟录制中…', true);
       return result;
     } catch (error) { notify(errorMessage(error)); return null; }
     finally { busy = previousBusy; document.body.classList.toggle('busy', busy); if (status) renderStatus(status); renderEpisodes(); }
@@ -297,7 +281,7 @@
       $('joint-age').hidden = true;
       document.querySelectorAll('.joint-value').forEach(el => el.textContent = '—');
       document.querySelectorAll('.joint-fill').forEach(el => el.style.width = '0%');
-      document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value, [data-replay], .mock-joint-slider').forEach(el => { el.disabled = true; el.title = '本地服务不可用，请检查服务进程与 SSH 转发'; });
+      document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value, [data-replay]').forEach(el => { el.disabled = true; el.title = '本地服务不可用，请检查服务进程与 SSH 转发'; });
       for (const camera of ['front', 'wrist']) { $(`camera-${camera}`).hidden = true; $(`placeholder-${camera}`).hidden = false; $(`source-${camera}`).textContent = '离线'; }
       $('record-help').textContent = '服务离线，请重连并核对录制状态。';
     } finally { pollBusy = false; }
@@ -365,34 +349,21 @@
       streams.delete(camera); delete previewFps[camera];
     }
   }
-  async function mockCamera(camera) {
-    cameraLoading[camera] = true;
-    let bitmap;
-    try {
-      const response = await fetch(`/api/camera/${camera}`, {cache:'no-store'});
-      if (!response.ok) throw new Error();
-      bitmap = await createImageBitmap(await response.blob());
-      if (status?.cameras?.[camera]?.simulated && status?.cameras?.[camera]?.connected) drawCamera(camera, bitmap);
-    } catch { cameraFailed[camera] = true; }
-    finally { bitmap?.close(); cameraLoading[camera] = false; }
-  }
   function refreshCameras() {
     const visible = serviceAvailable && !document.hidden && currentView === 'workspace';
     for (const camera of ['front', 'wrist']) {
       const info = status?.cameras?.[camera], ready = visible && info?.connected;
       if (!ready || info.simulated) streams.get(camera)?.abort();
-      if (!ready) continue;
-      if (info.simulated) { if (!cameraLoading[camera]) void mockCamera(camera); }
-      else if (!streams.has(camera)) {
+      if (!ready || info.simulated) continue;
+      if (!streams.has(camera)) {
         const controller = new AbortController(); streams.set(camera, controller);
         void streamCamera(camera, controller);
       }
     }
   }
   function actionPayload(action) {
-    if (action === 'connect') return { mode: $('mode-select').value };
+    if (action === 'connect') return { mode: 'hardware' };
     if (action === 'record_start') return { task: $('task-input').value.trim() };
-    if (action === 'demo' && $('task-input').value.trim()) return { task: $('task-input').value.trim() };
     return {};
   }
   function pausePreview() {
@@ -476,7 +447,6 @@
     if (replay && !replay.disabled) command('replay', { id: replay.dataset.replay });
   });
   $('notice-close').addEventListener('click', () => { $('notice').hidden = true; });
-  $('mode-select').addEventListener('change', () => { if (status) renderStatus(status); });
   $('task-input').addEventListener('input', () => { if (status) renderStatus(status); });
   $('gripper-value').addEventListener('input', event => { $('gripper-output').textContent = fixed(event.target.value); });
   $('gripper-value').addEventListener('change', event => command('gripper', { value: Number(event.target.value) }));
@@ -525,15 +495,10 @@
     const editing = event.target.closest('input, textarea, select, [contenteditable="true"]');
     if (event.key === 'Escape' && !$('stop-button').disabled) { event.preventDefault(); command('hold'); return; }
     if (editing) return;
-    const shortcuts = { r: 'record-button', o: 'gripper-open', c: 'gripper-close' }, button = $(shortcuts[event.key.toLowerCase()] || '');
+    const shortcuts = { r: 'record-button', s: 'gripper-open', k: 'gripper-close' }, button = $(shortcuts[event.key.toLowerCase()] || '');
     if (button && !button.disabled) { event.preventDefault(); button.click(); }
   });
   $('joints').innerHTML = Array.from({ length: 7 }, (_, index) => `<div class="joint"><div class="joint-label"><span>${index === 6 ? '夹爪' : `J${index + 1}`}</span></div><strong class="joint-value" id="joint-value-${index}">—</strong><div class="joint-track"><div class="joint-fill" id="joint-fill-${index}" style="width:0"></div></div></div>`).join('');
-  const poseControls = document.createElement('details'); poseControls.id = 'mock-pose-controls'; poseControls.className = 'mock-pose-controls';
-  poseControls.innerHTML = '<summary>模拟关节</summary><p>进入示教后可调节。</p><div class="mock-sliders">' + [[-2.53, 2.53], [-2.96, 0], [-3.49, 0], [-1.39, 1.57], [-1.57, 1.57], [-2.27, 2.27]].map(([min, max], index) => `<label>J${index + 1}<input class="mock-joint-slider" id="mock-joint-${index}" type="range" min="${min}" max="${max}" step="0.01" value="0" disabled><output id="mock-joint-output-${index}">0.00</output></label>`).join('') + '</div>';
-  $('joints').closest('.telemetry-panel').append(poseControls);
-  poseControls.addEventListener('input', event => { const index = event.target.id.split('-').pop(); const output = $(`mock-joint-output-${index}`); if (output) output.textContent = fixed(event.target.value); });
-  poseControls.addEventListener('change', event => { if (event.target.matches('.mock-joint-slider') && !event.target.disabled) command('mock_pose', { joints: Array.from({ length: 6 }, (_, index) => Number($(`mock-joint-${index}`).value)) }); });
   const latestReview = document.createElement('div'); latestReview.id = 'review-latest'; latestReview.className = 'review-latest'; latestReview.hidden = true; $('record-button').closest('.record-panel').append(latestReview);
   document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value').forEach(el => { el.disabled = true; el.title = '等待本地服务状态'; });
   renderEpisodes();
