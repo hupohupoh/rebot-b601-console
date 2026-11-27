@@ -35,7 +35,7 @@ input[type=range],.dataset-item input{accent-color:#333}.joint-fill{background:#
 .camera-source{color:#eee;background:#111c;border-color:#ffffff33}.camera-footer{justify-content:flex-end;padding:5px 12px}.camera-heading{padding:10px 12px}
 .camera-heading i{background:#777}.joint-value,.record-stats strong,.summary-item strong{color:#222}
 .telemetry-footer{color:#777}.workspace-footnote{color:#666;margin-top:12px}.workspace-footnote>span,.workspace-footnote .text-button{display:none}
-.control-area{gap:16px}.control-label{display:none}.field-help:empty,.muted:empty{display:none}.field-help{min-height:0;color:#666;font-size:11px;line-height:1.6}
+.control-area{gap:16px}.control-label{display:none}.field-help:empty,.muted:empty{display:none}.field-help{min-height:0;color:#666;font-size:11px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
 input[type=text],select,textarea,.camera-settings input{background:#fff;color:#222;border-color:#d6d6d6;font-size:12px}
 .field-label{font-size:11px;color:#555}.record-stats{margin:18px 0}.demo-button{color:#555}
 .page-footer{margin-top:20px;padding:10px 0;border:0;color:#666}.page-footer:has(#service-status:empty){display:none}
@@ -65,3 +65,26 @@ dialog::backdrop{background:#0006}dialog{box-shadow:0 16px 60px #0002}
 @media (max-width: 700px) {
   .workspace-grid > .control-area { grid-template-columns: 1fr; }
 }
+
+#target-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:5px; }
+#target-grid button { background:white; color:var(--ink); border:1px solid var(--line); border-radius:4px; padding:7px; }
+#target-grid button:disabled { opacity:1; }
+#target-grid .current-target { border-color:#3869ae; color:#26569a; }
+.plan-heading,.exposure-control { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 0; }
+.exposure-control { padding:6px 12px; }
+.exposure-control input { min-width:0; flex:1; }
+.gripper-tuning { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:8px; }
+.gripper-tuning-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; }
+.gripper-tuning-grid label { display:flex; flex-direction:column; gap:4px; font-size:11px; color:#555; min-width:0; }
+.gripper-tuning-grid input { width:100%; min-width:0; box-sizing:border-box; padding:6px 8px; border:1px solid #d6d6d6; border-radius:4px; background:#fff; color:#222; font-size:12px; }
+.vla-panel { grid-column: 1 / -1; }
+.vla-grid { display:grid; grid-template-columns:2fr 1fr 1fr 1fr; gap:10px; }
+.vla-task-row { display:grid; grid-template-columns:180px minmax(0,1fr); gap:10px; margin-top:10px; }
+.vla-params-grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; margin-top:10px; }
+.vla-params-grid label { display:flex; flex-direction:column; gap:4px; font-size:11px; color:#555; min-width:0; }
+.vla-params-grid input { width:100%; min-width:0; box-sizing:border-box; padding:7px 8px; border:1px solid #d6d6d6; border-radius:4px; background:#fff; color:#222; font-size:12px; }
+.vla-checkbox { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:12px; color:#444; }
+.vla-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.vla-stats { display:flex; flex-wrap:wrap; gap:16px; margin-top:12px; padding-top:10px; border-top:1px solid var(--line); font-size:11px; color:#666; }
+.vla-stats strong { font:12px Consolas,monospace; color:#222; margin-left:4px; }
+@media (max-width: 900px) { .vla-grid, .vla-task-row, .vla-params-grid { grid-template-columns:1fr; } }

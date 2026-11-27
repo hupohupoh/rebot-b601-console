@@ -13,12 +13,12 @@ from dmcan import DmCanContext, dmcan_device_type, dmcan_event_flag
 SDK_DIR = Path.home() / 'rebot_console_data/diagnostics/dmcan-2.1'
 
 
-def query(device, replies, motor, status, register=10):
+def query(device, replies, motor, status, register=10, timeout=.5):
     # DaMiao register reads and status refreshes share service ID 0x7ff.
     payload = bytes((motor, 0, 0xcc, 0)) if status else bytes((motor, 0, 0x33, register, 0, 0, 0, 0))
     start = time.monotonic()
     device.send_can(0, 0x7ff, payload)
-    deadline = start + 0.5
+    deadline = start + timeout
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             received, frame = replies.get(timeout=remaining)
@@ -73,10 +73,15 @@ def stream_angles(device, replies):
         select.select([sys.stdin], [], [], max(0, 0.02 - (time.monotonic() - started)))
 
 
-def check(device, read):
+def check(device, read, one_shot_tx=True):
     print('固件', device.get_version(), file=sys.stderr, flush=True)
     time.sleep(1.25)  # Channel status is reported once a second.
     stats = device.get_channel_stats(0)
+    if stats is not None and stats.enabled:
+        # Release channel 0 if an earlier process exited before running cleanup.
+        device.disable_channel(0)
+        time.sleep(1.25)
+        stats = device.get_channel_stats(0)
     timing = device.get_channel_baudrate_details(0)
     baud = device.get_channel_baudrate(0)
     if stats is None or stats.enabled or timing.mode != 0 or baud.canfd or baud.can_baudrate != 1_000_000:
@@ -89,7 +94,7 @@ def check(device, read):
             replies.put_nowait((time.monotonic(), event.frame))
 
     one_shot = type(timing).from_buffer_copy(timing)
-    one_shot.enable_retrans = 0
+    one_shot.enable_retrans = 0 if one_shot_tx else 1
     subscription = device.subscribe(dmcan_event_flag.RX_FRAME, on_receive, channel_mask=1)
     try:
         if bytes(one_shot) != bytes(timing):

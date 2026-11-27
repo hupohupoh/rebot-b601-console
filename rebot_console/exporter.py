@@ -29,8 +29,10 @@ def validate_episode(store, identity):
         meta, frames = store.get(identity), store.read_frames(identity)
     except (OSError, ValueError, KeyError) as error:
         return dict(valid=False, errors=[f'无法读取演示：{error}'], warnings=[], frame_count=0)
-    if meta.get('status') != 'finished':
-        errors.append('演示未正常结束；中断或正在录制的数据不可导出')
+    if meta.get('status') not in ('finished', 'interrupted'):
+        errors.append('录制尚未结束；正在录制的数据不可导出')
+    elif meta.get('status') == 'interrupted':
+        warnings.append('本条演示曾在采集中断；仅在人工审查确认可用后导出')
     if meta.get('success') is not True or meta.get('review_status') != 'approved':
         errors.append('必须人工审查并标记成功后才可导出')
     if meta.get('collection_kind') not in ('teaching','replay'):
@@ -77,17 +79,26 @@ def validate_episode(store, identity):
         previous = timestamp
         if 'source_timestamp' in frame:
             source = frame['source_timestamp']
-            if source_previous is not None and not period*.5 <= source-source_previous <= period*1.5:
+            if source_previous is not None and not period*.1 <= source-source_previous <= period*2.0:
                 errors.append(f'{prefix} 实际采集时间存在缺帧或过密采样')
             source_previous = source
         if frame['feedback_valid'] is not True:
             errors.append(f'{prefix} 关节反馈无效')
         if set(frame.get('images',{})) != set(cameras) or set(frame['camera_timestamps']) != set(cameras):
             errors.append(f'{prefix} 相机集合与录制配置不一致')
+        if 'joint_timestamp' in frame:
+            sync_ref, sync_limit = frame['joint_timestamp'], period*2.0 + 1e-8
+        elif 'source_timestamp' in frame:
+            sync_ref, sync_limit = frame['source_timestamp'], period*2.0 + 1e-8
+        else:
+            sync_ref, sync_limit = timestamp, period + 1e-8
+        cam_times = []
         for camera in cameras:
             camera_time = frame['camera_timestamps'].get(camera)
-            if camera_time is None or abs(camera_time-timestamp) > period+1e-8:
+            if camera_time is None or abs(camera_time-sync_ref) > sync_limit:
                 errors.append(f'{prefix} {camera} 相机时间不同步或时间戳缺失')
+            else:
+                cam_times.append(camera_time)
             try:
                 path = _image_path(store, identity, frame.get('images',{}).get(camera))
                 with path.open('rb') as image:
@@ -96,6 +107,8 @@ def validate_episode(store, identity):
                     errors.append(f'{prefix} {camera} 图像格式损坏')
             except (OSError, ValueError):
                 errors.append(f'{prefix} {camera} 图像缺失或路径无效')
+        if len(cam_times) == len(cameras) and len(cam_times) > 1 and max(cam_times) - min(cam_times) > period*2.0 + 1e-8:
+            errors.append(f'{prefix} 双路相机时间戳偏差过大')
     return dict(valid=not errors, errors=errors, warnings=warnings, frame_count=len(frames))
 
 

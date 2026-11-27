@@ -21,7 +21,7 @@ def configure_lab_camera(source):
     presets = {
         "usb-XHH-260509-ZW_IR-Camera_01.00.00-video-index0":
             ("auto_exposure=1", "white_balance_automatic=0",
-             "exposure_time_absolute=330,white_balance_temperature=4200,"
+             "exposure_time_absolute=260,white_balance_temperature=4200,"
              "gamma=145,brightness=16,contrast=1,saturation=100"),
         "usb-Generic_USB_Camera_200901010001-video-index0":
             ("auto_exposure=3", "exposure_dynamic_framerate=0,white_balance_automatic=1"),
@@ -72,11 +72,18 @@ def simulated_png(joints, view="front"):
 
 
 class CameraHub:
+    _retry_delay = 0.015
+    _reopen_delay = 0.25
+
     def __init__(self):
         self.mode = "mock"
         self.active = False
         self.caches = {}
         self.errors = {}
+        self.drops = {}
+        self.reconnects = {}
+        self.front_source = None
+        self.front_exposure = None
         self.stops = []
         self.workers = []
         self.generation = 0
@@ -100,6 +107,8 @@ class CameraHub:
                 except ValueError as error:
                     self.errors[name] = str(error)
                     continue
+                if name == "front":
+                    self.front_source = index
                 stop = threading.Event()
                 self.stops.append(stop)
                 worker = threading.Thread(target=self._capture, args=(name, index, stop, self.generation), daemon=True)
@@ -108,41 +117,85 @@ class CameraHub:
 
     def _capture(self, name, index, stop, generation):
         cap = None
+        consecutive_errors = 0
+        reopen_attempts = 0
+        max_consecutive_errors = 5
+        max_reopen_attempts = 10
+
+        def _open_capture(cv2):
+            device = cv2.VideoCapture(index, cv2.CAP_V4L2)
+            device.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            device.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
+            device.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+            device.set(cv2.CAP_PROP_FPS, FPS)
+            device.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if not device.isOpened():
+                device.release()
+                raise RuntimeError(f"相机 {index} 无法打开")
+            if (int(device.get(cv2.CAP_PROP_FRAME_WIDTH)), int(device.get(cv2.CAP_PROP_FRAME_HEIGHT))) != (WIDTH, HEIGHT) or abs(device.get(cv2.CAP_PROP_FPS) - FPS) > 0.1:
+                device.release()
+                raise RuntimeError("相机不支持当前 1280×720 / 30 fps 配置")
+            device.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+            configure_lab_camera(index)
+            return device
+
         try:
             import cv2
-            cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
-            cap.set(cv2.CAP_PROP_FPS, FPS)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
-            if not cap.isOpened():
-                raise RuntimeError(f"相机 {index} 无法打开")
-            if (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) != (WIDTH, HEIGHT) or abs(cap.get(cv2.CAP_PROP_FPS) - FPS) > 0.1:
-                raise RuntimeError("相机不支持当前 1280×720 / 30 fps 配置")
-            cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
-            configure_lab_camera(index)
+            cap = _open_capture(cv2)
             verified = False
             while not stop.is_set():
                 ok, frame = cap.read()
                 captured_at = time.monotonic()
-                if not ok:
-                    raise RuntimeError("相机读取中断")
+                if not ok or frame is None:
+                    consecutive_errors += 1
+                    with self.lock:
+                        if generation == self.generation:
+                            self.drops[name] = self.drops.get(name, 0) + 1
+                    if consecutive_errors < max_consecutive_errors:
+                        stop.wait(self._retry_delay)
+                        continue
+                    reopen_attempts += 1
+                    if reopen_attempts > max_reopen_attempts:
+                        raise RuntimeError("相机读取中断，多次重连失败")
+                    with self.lock:
+                        if generation == self.generation:
+                            self.errors[name] = f"相机短暂丢帧，正在自动重连 ({reopen_attempts}/{max_reopen_attempts})"
+                            self.reconnects[name] = self.reconnects.get(name, 0) + 1
+                            self.lock.notify_all()
+                    cap.release()
+                    cap = None
+                    if stop.wait(self._reopen_delay):
+                        break
+                    try:
+                        cap = _open_capture(cv2)
+                        consecutive_errors = 0
+                        verified = False
+                    except Exception:
+                        continue
+                    continue
+
                 driver_stamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
                 if 0 < driver_stamp <= captured_at and captured_at - driver_stamp < .5:
                     captured_at = driver_stamp
                 if frame.ndim == 3 and frame.shape == (HEIGHT, WIDTH, 3):
-                    ok, frame = cv2.imencode(".jpg", frame)
-                    if not ok:
-                        raise RuntimeError("相机图像编码失败")
+                    ok_enc, frame = cv2.imencode(".jpg", frame)
+                    if not ok_enc:
+                        consecutive_errors += 1
+                        continue
                 payload = frame.tobytes()
                 if not payload.startswith(b"\xff\xd8"):
-                    raise RuntimeError("相机未输出 MJPEG 数据")
+                    consecutive_errors += 1
+                    with self.lock:
+                        if generation == self.generation:
+                            self.drops[name] = self.drops.get(name, 0) + 1
+                    continue
                 if not verified:
                     decoded = cv2.imdecode(frame.reshape(-1), cv2.IMREAD_COLOR)
                     if decoded is None or decoded.shape[:2] != (HEIGHT, WIDTH):
                         raise RuntimeError("相机实际图像不是 1280×720")
                     verified = True
+                consecutive_errors = 0
+                reopen_attempts = 0
                 self.publish(name, (payload, captured_at, "image/jpeg"), generation)
         except Exception as exc:
             with self.lock:
@@ -153,12 +206,27 @@ class CameraHub:
             if cap is not None:
                 cap.release()
 
+    def set_front_exposure(self, value):
+        if self.mode != "hardware" or not self.status()["front"]["connected"] or self.front_source is None:
+            raise ValueError("请先连接前视相机")
+        if type(value) is not int or not 3 <= value <= 330:
+            raise ValueError("曝光范围为 0.3–33 ms")
+        source = self.front_source
+        node = f"/dev/video{source}" if isinstance(source, int) else source
+        try:
+            for control in ("auto_exposure=1", f"exposure_time_absolute={value}"):
+                subprocess.run(["v4l2-ctl", "-d", node, "-c", control], check=True, timeout=2, capture_output=True)
+            result = subprocess.check_output(["v4l2-ctl", "-d", node, "-C", "exposure_time_absolute"], text=True, timeout=2)
+            self.front_exposure = int(result.strip().split(":")[-1])
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ValueError("前视相机未确认曝光设置") from exc
+
     def publish(self, name, frame, generation):
         with self.lock:
             if generation != self.generation:
                 return
             self.caches[name] = frame
-            self.history.setdefault(name, deque(maxlen=5)).append(frame)
+            self.history.setdefault(name, deque(maxlen=15)).append(frame)
             self.times.setdefault(name, deque(maxlen=61)).append(frame[1])
             self.errors.pop(name, None)
             self.lock.notify_all()
@@ -173,13 +241,24 @@ class CameraHub:
 
     def record_frame(self, name, target, last):
         # Select a distinct capture near the 30 Hz dataset timestamp. Retain both
-        # sides of the target to absorb scheduler and unsynchronised UVC jitter.
+        # sides of the target to absorb scheduler and unsynchronised UVC jitter,
+        # and accept a fresh post-target capture within 2/FPS of `last` so slow
+        # cameras can re-anchor phase instead of failing on cumulative drift.
+        period = 1 / FPS
         with self.lock:
             self.lock.wait_for(lambda: name in self.errors or not self.active or
-                               (name in self.caches and self.caches[name][1] >= target - .5/FPS
+                               (name in self.caches and self.caches[name][1] >= target - .5 * period
                                 and self.caches[name][1] > last),
-                               timeout=max(0, target + 2/FPS - time.monotonic()))
-            choices = [f for f in self.history.get(name, ()) if f[1] > last and abs(f[1] - target) <= 1/FPS]
+                               timeout=max(0, target + 2 * period - time.monotonic()))
+            if name in self.errors or not self.active:
+                return None
+            history = self.history.get(name, ())
+            choices = [f for f in history if f[1] > last and abs(f[1] - target) <= period]
+            if not choices:
+                choices = [
+                    f for f in history
+                    if f[1] > last and (f[1] - last <= 2.0 * period if last > 0 else abs(f[1] - target) <= 2.0 * period)
+                ]
             return min(choices, key=lambda f: abs(f[1] - target), default=None)
 
     def _fps(self, name):
@@ -187,7 +266,7 @@ class CameraHub:
         if times and len(times) > 1 and times[-1] > times[0]:
             return round((len(times) - 1) / (times[-1] - times[0]), 1)
 
-    def frame(self, name, joints):
+    def frame(self, name, joints, max_age=0.5):
         if name not in ("front", "wrist"):
             return None
         if self.mode == "mock":
@@ -196,9 +275,25 @@ class CameraHub:
             return simulated_png(joints, name), time.monotonic(), "image/png"
         with self.lock:
             frame = self.caches.get(name)
-        if not frame or time.monotonic() - frame[1] > .5:
+        if not frame or time.monotonic() - frame[1] > max_age:
             return None
         return frame
+
+    def frame_with_age(self, name, joints):
+        """Return (payload, captured_at, mime, age_s) for the latest frame if available."""
+        if name not in ("front", "wrist"):
+            return None
+        if self.mode == "mock":
+            if not self.active:
+                return None
+            now = time.monotonic()
+            return simulated_png(joints, name), now, "image/png", 0.0
+        with self.lock:
+            frame = self.caches.get(name)
+        if not frame:
+            return None
+        age = max(0.0, time.monotonic() - frame[1])
+        return frame[0], frame[1], frame[2], age
 
     def status(self):
         now = time.monotonic()
@@ -206,10 +301,14 @@ class CameraHub:
             return {name: {"connected": self.active and (self.mode == "mock" or
                           (name in self.caches and now - self.caches[name][1] <= .5)),
                           "simulated": self.mode == "mock", "error": self.errors.get(name),
-                          "capture_fps": self._fps(name)}
+                          "capture_fps": self._fps(name),
+                          "drops": self.drops.get(name, 0),
+                          "reconnects": self.reconnects.get(name, 0)}
                     for name in ("front", "wrist")}
 
     def close(self):
+        self.front_exposure = None
+        self.front_source = None
         for stop in self.stops:
             stop.set()
         self.stops = []
@@ -217,6 +316,8 @@ class CameraHub:
             self.generation += 1
             self.caches = {}
             self.errors = {}
+            self.drops = {}
+            self.reconnects = {}
             self.history.clear()
             self.times.clear()
             self.lock.notify_all()

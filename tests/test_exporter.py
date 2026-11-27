@@ -47,6 +47,30 @@ class ExportTests(unittest.TestCase):
         pending = self.store.start('正在记录',{'simulation':False})
         self.assertFalse(validate_episode(self.store,pending)['valid'])
 
+    def test_reviewed_interrupted_episode_validates_with_warning_and_exports(self):
+        identity = self.store.start('中断可采纳', {'simulation': False, 'fps': 20})
+        for i, t in enumerate((0., .05, .1)):
+            self.store.append(
+                identity,
+                frame(t, state=[i * .1] * 7, action=[.7] * 7, gripper_target=.2 + i * .1,
+                      camera_timestamps={'front': t, 'wrist': t}),
+                {'front': PNG, 'wrist': PNG},
+            )
+        self.store.mark_interrupted(identity, 'front 相机与关节时序相差超过一帧')
+        self.assertFalse(validate_episode(self.store, identity)['valid'])
+        self.store.review(identity, True, '有效素材')
+        report = validate_episode(self.store, identity)
+        self.assertTrue(report['valid'], report)
+        self.assertTrue(any('中断' in w for w in report['warnings']))
+        root = Path(self.temp.name) / 'exports_interrupted'
+        def fake_export(store, ids, output, repo_id, split):
+            output.mkdir(parents=True)
+            return {'episodes': len(ids), 'frames': 2}
+        with patch('rebot_console.exporter._write_lerobot', side_effect=fake_export):
+            result = export_dataset(self.store, [identity], root, 'local/test')
+        self.assertEqual(result['episodes'], 1)
+        self.assertTrue(any('中断' in w for w in result['warnings']))
+
     def test_rejects_gaps_stale_camera_and_missing_image(self):
         gap = self.episode(times=(0.,.05,.2))
         self.assertIn('时间', ' '.join(validate_episode(self.store,gap)['errors']))
@@ -99,6 +123,18 @@ class ExportTests(unittest.TestCase):
         self.assertIn('实际采集时间',errors)
         self.assertIn('反馈',errors)
         self.assertIn('图像',errors)
+
+    def test_minor_loop_jitter_within_two_periods_validates(self):
+        # Simulate 20 FPS (period=0.05s) with realistic USB/OS micro-jitter within [0.1*T, 2.0*T].
+        identity = self.episode(times=(0.0, 0.05, 0.10))
+        frames = self.store.read_frames(identity)
+        frames[0]['source_timestamp'] = 0.0
+        frames[1]['source_timestamp'] = 0.085  # 1.7 * T
+        frames[2]['source_timestamp'] = 0.100  # 0.3 * T
+        path = self.store.episode_path(identity) / 'frames.jsonl'
+        path.write_text(''.join(json.dumps(f) + '\n' for f in frames), encoding='utf-8')
+        report = validate_episode(self.store, identity)
+        self.assertTrue(report['valid'], report['errors'])
 
     def test_separate_export_calls_cannot_leak_lineage(self):
         identity = self.episode()

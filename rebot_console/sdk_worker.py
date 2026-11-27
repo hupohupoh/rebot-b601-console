@@ -336,7 +336,29 @@ class SDKWorker:
                             self._hold()
                             self.state = 'teaching'
                             self.transition_start = self.clock()
-                        elif action in ('hold', 'stop'):
+                        elif action == 'policy_start':
+                            self._enable()
+                            self._hold()
+                            if request.get('target') is not None:
+                                target = vector(request.get('target'), 7, 'target')
+                                self._joint_check(target[:6])
+                                if not 0 <= target[6] <= 1:
+                                    raise ValueError('夹爪值必须在 0 到 1 之间')
+                                self.hold_target = target[:6]
+                                self.gripper_target = target[6]
+                            self.state = 'policy'
+                        elif action == 'policy_target':
+                            if not self.powered or self.state != 'policy':
+                                raise ValueError('当前未处于策略执行状态')
+                            if not self.feedback_valid:
+                                raise ValueError('反馈无效，禁止更新策略目标')
+                            target = vector(request.get('target'), 7, 'target')
+                            self._joint_check(target[:6])
+                            if not 0 <= target[6] <= 1:
+                                raise ValueError('夹爪值必须在 0 到 1 之间')
+                            self.hold_target = target[:6]
+                            self.gripper_target = target[6]
+                        elif action in ('hold', 'stop', 'policy_hold'):
                             if self.powered:
                                 try:
                                     self._hold()
@@ -380,7 +402,7 @@ class SDKWorker:
                 self._read_feedback()
                 self.last_tau = self._torque()
                 if now - self.last_heartbeat > self.config['watchdog_seconds']:
-                    if self.state in ('teaching', 'replaying'):
+                    if self.state in ('teaching', 'replaying', 'policy'):
                         self._hold(read=False)
                     self.error = 'parent heartbeat 超时，已切换保持；不是实体急停'
                 if self.state == 'replaying':
@@ -403,7 +425,12 @@ class SDKWorker:
                     if elapsed + 1e-9 >= times[-1] and all(abs(a-b)<1e-9 for a,b in zip(self.hold_target,self.replay[-1][1][:6])):
                         self.state = 'hold'
                         self.replay_done = True
-                if self.state == 'teaching':
+                if self.state == 'policy':
+                    period = min(max(float(dt), 0), 0.1)
+                    target = [old + max(-v*period, min(v*period, new-old))
+                              for old,new,v in zip(self.command_target,self.hold_target,self.config['max_joint_velocity'])]
+                    kp, kd = self.config['hold_kp'], self.config['hold_kd']
+                elif self.state == 'teaching':
                     ratio = min(1, max(0, (now-self.transition_start) / self.config['transition_seconds']))
                     blend = ratio*ratio*(3-2*ratio)
                     target = [a+blend*(b-a) for a,b in zip(self.hold_target,self.joints[:6])]

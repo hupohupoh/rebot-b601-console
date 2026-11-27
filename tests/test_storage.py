@@ -58,9 +58,19 @@ class StoreTests(unittest.TestCase):
     def test_recordings_survive_restart_as_interrupted(self):
         self.store.append(self.id, frame(), {})
         reopened = EpisodeStore(self.temp.name)
-        self.assertEqual(reopened.get(self.id)['status'], 'interrupted')
+        meta = reopened.get(self.id)
+        self.assertEqual(meta['status'], 'interrupted')
+        self.assertEqual(meta['frame_count'], 1)
+        reviewed = reopened.review(self.id, True, '可用中断片段')
+        self.assertTrue(reviewed['success'])
+        empty_id = reopened.start('无帧中断', {'simulation': True})
+        reopened.mark_interrupted(empty_id, '无有效帧')
         with self.assertRaises(ValueError):
-            reopened.review(self.id, True)
+            reopened.review(empty_id, True)
+        active_id = reopened.start('录制中', {'simulation': True})
+        reopened.append(active_id, frame(), {})
+        with self.assertRaises(ValueError):
+            reopened.review(active_id, True)
 
     def test_camera_configuration_and_units_are_preserved(self):
         identity = self.store.start('单相机', {'simulation':False,'camera_names':['front'],

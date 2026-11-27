@@ -73,7 +73,10 @@ class EpisodeStore:
             if directory.is_dir() and (directory/'meta.json').is_file():
                 meta = self._read_meta(directory)
                 if meta.get('status') == 'recording':
+                    frames = self.read_frames(directory.name)
                     meta.update(status='interrupted', review_status='pending', success=None,
+                                frame_count=len(frames),
+                                duration=frames[-1]['timestamp'] if frames else 0,
                                 interruption_reason='服务中断，录制未正常结束')
                     self._write_meta(directory, meta)
 
@@ -153,8 +156,10 @@ class EpisodeStore:
                 raise ValueError('相机图像必须是 PNG/JPEG')
             validated_images[name] = (data, extension)
         with self._lock:
-            meta = self.get(identity)
-            if meta['status'] != 'recording':
+            if identity not in self._last:
+                meta = self.get(identity)
+                if meta['status'] != 'recording':
+                    raise ValueError('演示已停止，不能继续写入')
                 raise ValueError('演示已停止，不能继续写入')
             last, count = self._last[identity]
             if last is not None and frame['timestamp'] <= last:
@@ -164,16 +169,23 @@ class EpisodeStore:
             for name, (data, extension) in validated_images.items():
                 relative = f'frames/{name}/{count:06d}.{extension}'
                 path = directory/relative
-                path.parent.mkdir(parents=True, exist_ok=True)
+                if not path.parent.is_dir():
+                    path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
                 frame['images'][name] = relative
             with (directory/'frames.jsonl').open('a',encoding='utf-8') as file:
                 file.write(json.dumps(frame, ensure_ascii=False, allow_nan=False)+'\n')
                 file.flush()
-                os.fsync(file.fileno())
             self._last[identity] = (frame['timestamp'], count+1)
 
-    def mark_keyframe(self, identity):
+    def _fsync_frames(self, directory):
+        frames_path = directory/'frames.jsonl'
+        if frames_path.is_file():
+            with frames_path.open('r+', encoding='utf-8') as file:
+                file.flush()
+                os.fsync(file.fileno())
+
+    def mark_keyframe(self, identity, **extra):
         with self._lock:
             directory = self.episode_path(identity)
             meta = self.get(identity)
@@ -182,7 +194,7 @@ class EpisodeStore:
             timestamp, count = self._last[identity]
             if not count:
                 raise ValueError("正在等待第一帧")
-            marker = {"frame_index": count - 1, "timestamp": timestamp}
+            marker = {"frame_index": count - 1, "timestamp": timestamp, **extra}
             markers = meta.setdefault("keyframes", [])
             if not markers or markers[-1] != marker:
                 markers.append(marker)
@@ -193,23 +205,30 @@ class EpisodeStore:
         if success is not None and type(success) is not bool:
             raise ValueError('success 必须是布尔值或 null')
         with self._lock:
+            directory = self.episode_path(identity)
             meta = self.get(identity)
             if meta['status'] != 'recording':
                 raise ValueError('演示不在录制中')
+            self._fsync_frames(directory)
             frames = self.read_frames(identity)
             meta.update(status='finished', frame_count=len(frames), finished_at=_now(), success=success,
                         duration=frames[-1]['timestamp'] if frames else 0)
             # Finishing never replaces human review, even when caller knows success.
-            self._write_meta(self.episode_path(identity), meta)
+            self._write_meta(directory, meta)
             self._last.pop(identity, None)
             return meta
 
     def mark_interrupted(self, identity, reason='录制中断'):
         with self._lock:
+            directory = self.episode_path(identity)
             meta = self.get(identity)
+            self._fsync_frames(directory)
+            frames = self.read_frames(identity)
             meta.update(status='interrupted', success=None, review_status='pending',
-                        frame_count=len(self.read_frames(identity)), interruption_reason=str(reason))
-            self._write_meta(self.episode_path(identity), meta)
+                        frame_count=len(frames),
+                        duration=frames[-1]['timestamp'] if frames else 0,
+                        interruption_reason=str(reason))
+            self._write_meta(directory, meta)
             self._last.pop(identity, None)
             return meta
 
@@ -218,12 +237,18 @@ class EpisodeStore:
             raise ValueError('审查结果必须是布尔值')
         with self._lock:
             meta = self.get(identity)
-            if meta['status'] != 'finished':
-                raise ValueError('只有正常结束的演示可以审查')
+            if meta['status'] not in ('finished', 'interrupted'):
+                raise ValueError('录制尚未结束，不能审查')
+            if meta.get('frame_count', 0) < 1:
+                raise ValueError('该演示没有已保存帧，无法审查')
             meta.update(success=success, review_status='approved' if success else 'rejected',
                         note=str(note), reviewed_at=_now())
             self._write_meta(self.episode_path(identity), meta)
             return meta
+
+    def count(self):
+        with self._lock:
+            return sum(1 for path in self.root.iterdir() if path.is_dir() and (path/'meta.json').is_file())
 
     def list(self):
         with self._lock:

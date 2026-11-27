@@ -1,6 +1,7 @@
 """Control adapters. No motor modules are imported by the web process."""
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import os
@@ -16,6 +17,33 @@ class ControlError(ValueError):
 
 JOINT_LIMITS = [(-2.53, 2.53), (-2.96, 0), (-3.49, 0),
                 (-1.39, 1.57), (-1.57, 1.57), (-2.27, 2.27)]
+DEFAULT_GRIPPER_CONFIG = {"close_limit": 0.1, "open_limit": 0.9, "torque": 0.3}
+
+
+def validate_gripper_config(config):
+    """Validate J7 cutoff opening thresholds and feedforward torque within 2 N·m."""
+    if not isinstance(config, dict):
+        raise ControlError("夹爪参数格式无效")
+    merged = {**DEFAULT_GRIPPER_CONFIG, **config}
+    if any(isinstance(merged[key], bool) for key in DEFAULT_GRIPPER_CONFIG):
+        raise ControlError("夹爪参数不能为布尔值")
+    try:
+        close_limit = float(merged["close_limit"])
+        open_limit = float(merged["open_limit"])
+        torque = float(merged["torque"])
+    except (TypeError, ValueError) as exc:
+        raise ControlError("夹爪参数必须为数字") from exc
+    if not all(math.isfinite(value) for value in (close_limit, open_limit, torque)):
+        raise ControlError("夹爪参数不能包含 NaN 或无穷大")
+    if not 0.0 <= close_limit < open_limit <= 1.0:
+        raise ControlError("失能位置需满足 0 ≤ 闭合限位 < 张开限位 ≤ 1")
+    if not 0.0 <= torque <= 2.0:
+        raise ControlError("夹爪持续力矩需要在 0 到 2.0 N·m 之间")
+    return {
+        "close_limit": round(close_limit, 4),
+        "open_limit": round(open_limit, 4),
+        "torque": round(torque, 4),
+    }
 
 
 def finite_vector(values, length=7):
@@ -76,6 +104,30 @@ class MockControl:
         self._connected()
         self.state = "teaching"
 
+    def policy_start(self, target=None):
+        self._connected()
+        self.animation = None
+        self.replay_frames = None
+        if target is not None:
+            pose = validate_pose(target)
+            self.joints = list(pose)
+            self.gripper_target = pose[6]
+        self.state = "policy"
+
+    def policy_target(self, values):
+        self._connected()
+        if self.state != "policy":
+            raise ControlError("未处于自主策略执行状态")
+        pose = validate_pose(values)
+        self.joints = list(pose)
+        self.gripper_target = pose[6]
+
+    def policy_hold(self):
+        self._connected()
+        self.animation = None
+        self.replay_frames = None
+        self.state = "hold"
+
     def hold(self):
         self._connected()
         self.state = "hold"
@@ -99,6 +151,9 @@ class MockControl:
             raise ControlError("夹爪开度需要在 0 到 1 之间")
         self.gripper_target = float(value)
         self.joints[6] = self.gripper_target
+
+    def gripper_config(self, config):
+        self.gripper_cfg = validate_gripper_config(config)
 
     def demo(self):
         self.teach()
@@ -174,9 +229,11 @@ def hardware_preflight(config_path, allow_hardware=False):
 
 class HardwareControl:
     """JSONL bridge to an independently supervised SDK process."""
-    def __init__(self, config_path):
+    snapshot_stale_seconds = 0.1
+
+    def __init__(self, config_path, config=None):
         self.config_path = Path(config_path).resolve()
-        self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.config = config if config is not None else json.loads(self.config_path.read_text(encoding="utf-8"))
         self.process = None
         self.current = {"connected": False, "state": "disconnected", "joints": [0] * 7,
                         "action": None, "feedback_valid": False, "powered": False,
@@ -186,6 +243,7 @@ class HardwareControl:
         self.counter = 0
         self.error = None
         self.snapshot_received = 0.0
+        self.history = deque(maxlen=100)
 
     def _read(self):
         try:
@@ -198,14 +256,24 @@ class HardwareControl:
                     if isinstance(message.get("snapshot"), dict):
                         self.current.update(message["snapshot"])
                         self.snapshot_received = time.monotonic()
+                        sample_stamp = self.current.get("sample_timestamp")
+                        if (
+                            self.current.get("connected")
+                            and self.current.get("feedback_valid")
+                            and isinstance(sample_stamp, (int, float))
+                            and not isinstance(sample_stamp, bool)
+                        ):
+                            self.history.append((float(sample_stamp), dict(self.current)))
                     pending = self.pending.get(message.get("id"))
                     if pending:
                         pending["reply"] = message
                         pending["event"].set()
         finally:
             with self.lock:
-                self.current.update(connected=False, feedback_valid=False, state="fault")
-                self.error = "控制进程已退出；请检查 Nano 控制日志和机械臂状态"
+                self.history.clear()
+                if self.current.get("state") != "disconnected":
+                    self.current.update(connected=False, feedback_valid=False, state="fault")
+                self.error = self.current.get("error") or "控制进程已退出；请检查 Nano 控制日志和机械臂状态"
                 for pending in self.pending.values():
                     pending["event"].set()
 
@@ -234,14 +302,16 @@ class HardwareControl:
             raise ControlError((reply or {}).get("error") or self.error or "控制指令失败")
         return reply
 
+    def worker_args(self):
+        return ["-m", "rebot_console.sdk_worker", "--config", str(self.config_path)]
+
     def connect(self):
         env = os.environ.copy()
         package_root = str(Path(__file__).resolve().parent.parent)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, self.config.get("sdk_root"), env.get("PYTHONPATH")]))
         log = self.config_path.parent / "sdk-worker.log"
         self.log_file = log.open("a", encoding="utf-8")
-        self.process = subprocess.Popen([self.config["sdk_python"], "-m", "rebot_console.sdk_worker",
-                                         "--config", str(self.config_path)], stdin=subprocess.PIPE,
+        self.process = subprocess.Popen([self.config["sdk_python"], *self.worker_args()], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.log_file, text=True,
                                         encoding="utf-8", bufsize=1, env=env)
         threading.Thread(target=self._read, daemon=True).start()
@@ -251,12 +321,38 @@ class HardwareControl:
     def snapshot(self):
         with self.lock:
             result = dict(self.current)
-            if result.get("connected") and time.monotonic() - self.snapshot_received > .1:
+            if result.get("connected") and time.monotonic() - self.snapshot_received > self.snapshot_stale_seconds:
                 result.update(feedback_valid=False, error="控制状态已过期")
             return result
 
+    def snapshot_near(self, target, max_delta):
+        """Return the closest valid snapshot within max_delta of target."""
+        with self.lock:
+            state = self.current.get("state")
+            valid = [
+                (abs(stamp - target), snap)
+                for stamp, snap in self.history
+                if snap.get("connected")
+                and snap.get("feedback_valid")
+                and snap.get("state") == state
+            ]
+            if not valid:
+                return None
+            delta, snap = min(valid, key=lambda item: item[0])
+            return dict(snap) if delta <= max_delta else None
+
     def teach(self):
         self._rpc("teach")
+
+    def policy_start(self, target=None):
+        payload = {"target": validate_pose(target)} if target is not None else {}
+        self._rpc("policy_start", **payload)
+
+    def policy_target(self, values):
+        self._rpc("policy_target", target=validate_pose(values))
+
+    def policy_hold(self):
+        self._rpc("policy_hold")
 
     def hold(self):
         self._rpc("hold")
@@ -291,3 +387,36 @@ class HardwareControl:
             except subprocess.TimeoutExpired:
                 self.process.terminate()
             self.log_file.close()
+
+class NativeTeachingControl(HardwareControl):
+    snapshot_stale_seconds = 0.25
+
+    def worker_args(self):
+        return self.config["worker_args"]
+
+    def gripper_config(self, config):
+        self._rpc("gripper_config", **validate_gripper_config(config))
+
+    @staticmethod
+    def configuration(root):
+        diagnostics = root / "diagnostics"
+        script = Path(__file__).resolve().parents[1] / "scripts/native_teaching.py"
+        model = diagnostics / "rebot-gravity-model.urdf"
+        vendor = diagnostics / "dmcan-2.1/venv/lib/python3.12/site-packages"
+        python = Path.home() / "rebot_lerobot/.venv/bin/python"
+        if all(path.exists() for path in (python, script, model, vendor, diagnostics / "dmcan-2.1/libdmcan.so")):
+            return dict(sdk_python=str(python), sdk_root=str(vendor), worker_args=[str(script), str(model)])
+
+    def close(self):
+        proc = self.process
+        if proc:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+            self.log_file.close()
+            self.process = None

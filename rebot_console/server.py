@@ -6,6 +6,7 @@ import hmac
 import json
 import mimetypes
 import secrets
+import signal
 import struct
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +55,8 @@ def make_server(app, host="127.0.0.1", port=8765):
             try:
                 if path == "/api/status":
                     self.json({"ok": True, "status": app.status()})
+                elif path == "/api/vla/status":
+                    self.json({"ok": True, "vla": app.vla.status(), "vla_config": dict(app.vla_config)})
                 elif path == "/api/episodes":
                     self.json({"ok": True, "episodes": app.store.list()})
                 elif path.startswith("/api/episodes/"):
@@ -192,11 +195,18 @@ def main(argv=None):
     app = ConsoleApp(args.data_dir, args.hardware_config, args.allow_hardware)
     server = make_server(app, args.host, args.port)
     print(f"reBot Console ready: http://{args.host}:{server.server_port} — 默认模拟，不会自动连接电机", flush=True)
+    previous_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+    if hasattr(signal, "SIGTERM"):
+        def _stop_on_sigterm(_signum, _frame):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, _stop_on_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if hasattr(signal, "SIGTERM") and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
         app.close()
 
