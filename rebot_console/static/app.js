@@ -3,10 +3,11 @@
   const $ = id => document.getElementById(id);
   const token = document.querySelector('meta[name="rebot-token"]').content;
   const stateNames = { idle: '已连接 · 失能', disconnected: '未连接', hold: '位置保持', teaching: '手拖示教', replaying: '轨迹回放', policy: 'VLA 自主执行', fault: '设备故障' };
-  const vlaPhaseNames = { idle: '待机', homing: '平滑归位中', connecting: '连接推理服务', running: '自主执行中', holding: '已保持暂停', completed: '执行完成', error: '异常保持' };
+  const vlaPhaseNames = { idle: '待机', connecting: '等待首帧推理', running: '自主执行中', holding: '已停止 · 保持', completed: '执行完成', error: '执行异常' };
   const viewNames = { workspace: '工作台', episodes: '演示与回放', dataset: '数据集', settings: '设备设置', guide: '使用指南' };
   let status = null, episodes = [], busy = false, selected = new Set(), reviewId = null, pollBusy = false, heartbeatBusy = false, serviceAvailable = false, currentView = 'workspace', lastError = null, lastRecordingId = null, framesLoading = false, episodeControlState = '', settingsInitialized = false, vlaInitialized = false;
   let cameraDevices = [], cameraDraft = null, deviceScanBusy = false, devicesLoaded = false;
+  let activeCommands = 0;
   const knownCameraNames = new Map();
   const targets = ['A1','A2','A3','B1','B2','B3','C1','C2','C3'];
   const plan = JSON.parse(sessionStorage.getItem('pick-place-plan') || '{"order":[],"step":0,"episode":null,"custom":"","type":"custom"}');
@@ -134,7 +135,7 @@
   function renderStatus(next) {
     const wasRecording = status?.recording;
     status = next; serviceAvailable = true;
-    const connected = Boolean(status.connected), recording = status.recording, hardware = status.mode === 'hardware', teaching = status.state === 'teaching', holding = status.state === 'hold', replaying = status.state === 'replaying', vlaRunning = Boolean(status.vla?.running) || status.state === 'policy', available = !busy;
+    const connected = Boolean(status.connected), powered = Boolean(status.powered), recording = status.recording, hardware = status.mode === 'hardware', teaching = status.state === 'teaching', holding = status.state === 'hold', replaying = status.state === 'replaying', vlaRunning = Boolean(status.vla?.running) || status.state === 'policy', available = !busy;
     if (!settingsInitialized) {
       $('settings-task').value = status.task || '';
       settingsInitialized = true;
@@ -152,27 +153,29 @@
     $('record-indicator').hidden = !recording;
     $('status-notices').hidden = !(status.notices || []).length;
     $('status-notices').textContent = (status.notices || []).join(' · ');
-    $('state-badge').textContent = stateNames[status.state] || status.state || '未知';
+    const stateName = connected && !powered && status.state !== 'fault' ? stateNames.idle : stateNames[status.state];
+    $('state-badge').textContent = stateName || status.state || '未知';
     $('state-badge').className = `state-badge ${connected ? 'active' : ''} ${status.state === 'fault' ? 'fault' : ''}`;
-    $('control-state').textContent = stateNames[status.state] || '等待连接';
+    $('control-state').textContent = connected || powered ? `驱动${powered ? '已使能' : '已失能'} · ${stateName || '状态未知'}` : '等待连接';
     const hardwareMissing = status.hardware?.missing || [];
     const connectReason = cameraPreview ? '请先关闭相机预览' : !status.hardware?.ready ? `实机未就绪：${hardwareMissing.join('、') || '请检查设备设置'}` : connected ? '设备已连接' : '';
     setEnabled('connect-button', available && !connected && !reading && !cameraPreview && Boolean(status.hardware?.ready), reading ? '请先关闭关节反馈' : connectReason || '正在处理请求');
     $('camera-preview-button').textContent = cameraPreview ? '关闭预览' : '连接相机';
     $('camera-preview-button').dataset.action = cameraPreview ? 'camera_stop' : 'camera_preview';
     setEnabled('camera-preview-button', available && !connected && !recording, '请先断开机械臂');
-    setEnabled('disconnect-button', available && connected && !recording && !vlaRunning, vlaRunning ? '请先停止 VLA 策略' : recording ? '请先结束录制，再断开设备' : '请先连接设备');
+    setEnabled('disconnect-button', available && connected && !powered && !recording && !vlaRunning, powered ? '请停止并保持，支撑机械臂后先失能' : recording ? '请先结束录制，再断开设备' : '请先连接设备');
     const pulse = status.gravity_pulse || {};
     setEnabled('gravity-pulse', available && pulse.enabled && !pulse.running && !connected && !reading && !recording && !vlaRunning && status.capture_test?.state !== 'running', '测试前关闭关节读取并断开设备控制');
     $('pulse-result').textContent = pulse.message || '';
-    $('stop-button').firstChild.nextSibling.textContent = (pulse.running || status.native) ? '停止并失能' : '停止并保持';
-    setEnabled('stop-button', serviceAvailable && (connected || pulse.running), '请先连接设备');
-    const directTeach = !connected && status.hardware?.backend === 'dmcan' && status.hardware.ready;
-    setEnabled('teach-button', available && !pulse.running && status.capture_test?.state !== 'running' && !recording && !vlaRunning && (directTeach || (connected && (holding || status.state === 'idle'))), !connected ? '请先连接设备' : vlaRunning ? '请先停止 VLA 策略' : teaching ? '当前已在手拖示教' : replaying ? '请先停止回放并保持' : recording ? '请先结束录制' : '请先切换到位置保持');
+    $('stop-label').textContent = pulse.running ? '停止测试' : '停止并保持';
+    setEnabled('stop-button', serviceAvailable && (powered || pulse.running || vlaRunning), '当前驱动未使能');
+    setEnabled('enable-button', available && connected && !powered && status.feedback_valid && ['idle', 'hold'].includes(status.state), !connected ? '请先连接设备' : powered ? '驱动已使能' : '等待有效关节反馈');
+    setEnabled('disarm-button', available && connected && powered && !recording && !vlaRunning && (holding || status.state === 'fault'), !powered ? '驱动已失能' : '请先停止并保持');
+    setEnabled('teach-button', available && powered && holding && !recording && !vlaRunning, !powered ? '请先使能机械臂' : vlaRunning ? '请先停止 VLA 策略' : teaching ? '当前已在手拖示教' : replaying ? '请先停止回放并保持' : recording ? '请先结束录制' : '请先切换到位置保持');
     $('teach-button').innerHTML = teaching ? '<span>⌁</span>示教中' : '<span>⌁</span>进入手拖示教';
     $('connection-help').textContent = !status.hardware?.ready ? '实机未就绪，查看设备设置。' : '';
-    $('teach-help').textContent = directTeach ? '托稳后点击，自动连接并使能。' : status.native ? '托稳后进入示教；Esc 停止并失能。' : replaying ? '回放中，可停止并保持。' : '';
-    const gripperReady = available && connected && (teaching || holding) && status.state !== 'fault';
+    $('teach-help').textContent = teaching ? '手动调整姿态后，点击「停止并保持」或按 Esc。' : '';
+    const gripperReady = available && connected && powered && !vlaRunning && (teaching || holding);
     for (const id of ['gripper-close', 'gripper-open', 'gripper-value']) setEnabled(id, gripperReady, '请连接设备，并进入保持或手拖示教状态');
     if (document.activeElement !== $('gripper-value') && Number.isFinite(status.gripper_target)) $('gripper-value').value = status.gripper_target;
     $('gripper-output').textContent = fixed(status.gripper_target);
@@ -252,6 +255,9 @@
     $('trial-status').textContent = status.capture_test?.message || '';
     $('service-status').textContent = '';
     const activeError = status.last_error || (status.state === 'fault' ? status.error : null);
+    const hasError = Boolean(activeError || status.vla?.error || status.vla_probe?.ok === false);
+    const resetBlocked = powered || (connected && status.state === 'fault');
+    setEnabled('clear-error-button', available && hasError && !resetBlocked, powered ? '请先失能' : resetBlocked ? '请先断开故障设备' : '没有待清除的报错');
     if (activeError && activeError !== lastError) { lastError = activeError; notify(activeError); }
     if (!activeError) lastError = null;
     if (status.export_result) renderExportResult(status.export_result);
@@ -278,18 +284,18 @@
       $('vla-max-step-delta').value = cfg.max_step_delta ?? 0.05;
       $('vla-replan-interval').value = cfg.replan_interval ?? 15;
       $('vla-max-steps').value = cfg.max_steps ?? 900;
-      $('vla-go-home').checked = Boolean(cfg.go_home_first);
       vlaInitialized = true;
     }
-    for (const id of ['vla-server-url', 'vla-protocol', 'vla-model-name', 'vla-front-key', 'vla-resolution', 'vla-target-preset', 'vla-task', 'vla-control-hz', 'vla-max-step-delta', 'vla-replan-interval', 'vla-max-steps', 'vla-go-home']) {
+    for (const id of ['vla-server-url', 'vla-protocol', 'vla-model-name', 'vla-front-key', 'vla-resolution', 'vla-target-preset', 'vla-task', 'vla-control-hz', 'vla-max-step-delta', 'vla-replan-interval', 'vla-max-steps']) {
       $(id).disabled = !serviceAvailable || busy || vlaRunning;
     }
     const camsReady = Boolean(next.cameras?.front?.connected && next.cameras?.wrist?.connected);
-    const canStart = available && connected && !vlaRunning && !next.recording && camsReady && next.feedback_valid && ['hold', 'idle'].includes(next.state);
-    const startReason = !connected ? '请先连接设备' : vlaRunning ? '策略正在执行' : !camsReady ? '需要前视与腕部两路相机' : !next.feedback_valid ? '关节反馈无效' : next.recording ? '请先结束录制' : !['hold', 'idle'].includes(next.state) ? '请先切换到保持或待机状态' : '正在处理请求';
+    const canStart = available && connected && next.powered && !vlaRunning && !next.recording && camsReady && next.feedback_valid && next.state === 'hold';
+    const startReason = !connected ? '请先连接设备' : !next.powered ? '请先使能机械臂' : vlaRunning ? '策略正在执行' : !camsReady ? '需要前视与腕部两路相机' : !next.feedback_valid ? '关节反馈无效' : next.recording ? '请先结束录制' : next.state !== 'hold' ? '请先停止并保持' : '正在处理请求';
     setEnabled('vla-probe-button', available && !vlaRunning, '执行期间不可检测');
     setEnabled('vla-save-button', available && !vlaRunning, '执行期间不可修改配置');
     setEnabled('vla-start-button', canStart, startReason);
+    $('vla-start-note').textContent = canStart ? '策略将从当前反馈姿态开始。' : startReason;
     setEnabled('vla-stop-button', serviceAvailable && vlaRunning, '当前未在执行 VLA 策略');
     $('vla-phase-badge').textContent = vlaPhaseNames[vla.phase] || vla.phase || '待机';
     $('vla-phase-badge').className = `badge ${vla.phase === 'error' ? 'bad' : vlaRunning ? 'good' : 'neutral'}`;
@@ -319,7 +325,6 @@
       max_step_delta: Number($('vla-max-step-delta').value),
       replan_interval: Number($('vla-replan-interval').value),
       max_steps: Number($('vla-max-steps').value),
-      go_home_first: Boolean($('vla-go-home').checked),
     };
   }
   function renderExportResult(result) {
@@ -404,8 +409,9 @@
     finally { framesLoading = false; }
   }
   async function command(action, payload = {}) {
-    if (busy && action !== 'hold') return null;
-    const previousBusy = busy; busy = true; document.body.classList.add('busy'); if (status) renderStatus(status);
+    if (busy && !['hold', 'vla_stop'].includes(action)) return null;
+    activeCommands += 1;
+    busy = true; document.body.classList.add('busy'); if (status) renderStatus(status);
     try {
       const result = await api('/api/command', { action, ...payload });
       if (result.status) renderStatus(result.status);
@@ -416,9 +422,10 @@
       if (action === 'review' || action === 'record_stop') await refreshEpisodes();
       if (action === 'export') { if (result.result) renderExportResult(result.result); else if (result.export_result) renderExportResult(result.export_result); }
       if (action === 'configure') notify('配置已保存。', true);
+      if (action === 'clear_error') notify('报错已清除。', true);
       return result;
     } catch (error) { notify(errorMessage(error)); return null; }
-    finally { busy = previousBusy; document.body.classList.toggle('busy', busy); if (status) renderStatus(status); renderEpisodes(); }
+    finally { activeCommands -= 1; busy = activeCommands > 0; document.body.classList.toggle('busy', busy); if (status) renderStatus(status); renderEpisodes(); }
   }
   async function pollStatus() {
     if (pollBusy) return;
@@ -514,6 +521,7 @@
   }
   function actionPayload(action) {
     if (action === 'connect') return { mode: 'hardware' };
+    if (action === 'disarm') return { supported: true };
     if (action === 'record_start') return { task: plan.type === 'pick' ? pickLabel() : $('task-input').value.trim() };
     return {};
   }
@@ -580,7 +588,12 @@
     const viewButton = event.target.closest('[data-view], [data-go]');
     if (viewButton) showView(viewButton.dataset.view || viewButton.dataset.go);
     const actionButton = event.target.closest('[data-action]');
-    if (actionButton && !actionButton.disabled) command(actionButton.dataset.action, actionPayload(actionButton.dataset.action));
+    if (actionButton && !actionButton.disabled) {
+      const action = actionButton.dataset.action;
+      if (action !== 'disarm' || window.confirm('失能会解除关节驱动力矩。请托稳或支撑机械臂，确认后继续。')) {
+        command(action, actionPayload(action));
+      }
+    }
     const gripperButton = event.target.closest('[data-gripper]');
     if (gripperButton && !gripperButton.disabled) command('gripper', { value: Number(gripperButton.dataset.gripper) });
     const review = event.target.closest('[data-review]');
@@ -690,7 +703,7 @@
   });
   $('joints').innerHTML = Array.from({ length: 7 }, (_, index) => `<div class="joint"><div class="joint-label"><span>${index === 6 ? '夹爪' : `J${index + 1}`}</span></div><strong class="joint-value" id="joint-value-${index}">—</strong><div class="joint-track"><div class="joint-fill" id="joint-fill-${index}" style="width:0"></div></div></div>`).join('');
   const latestReview = document.createElement('div'); latestReview.id = 'review-latest'; latestReview.className = 'review-latest'; latestReview.hidden = true; $('record-button').closest('.record-panel').append(latestReview);
-  document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value').forEach(el => { el.disabled = true; el.title = '等待本地服务状态'; });
+  document.querySelectorAll('[data-action], [data-gripper], #export-button, #configure-button, #gripper-value, #vla-probe-button, #vla-save-button, #vla-start-button, #vla-stop-button').forEach(el => { el.disabled = true; el.title = '等待本地服务状态'; });
   renderEpisodes();
   showView(location.hash.slice(1) || 'workspace');
   pollStatus(); refreshEpisodes(); refreshDevices();

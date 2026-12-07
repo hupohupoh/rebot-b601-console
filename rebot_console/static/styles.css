@@ -83,7 +83,8 @@ dialog::backdrop{background:#0006}dialog{box-shadow:0 16px 60px #0002}
 .vla-params-grid { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; margin-top:10px; }
 .vla-params-grid label { display:flex; flex-direction:column; gap:4px; font-size:11px; color:#555; min-width:0; }
 .vla-params-grid input { width:100%; min-width:0; box-sizing:border-box; padding:7px 8px; border:1px solid #d6d6d6; border-radius:4px; background:#fff; color:#222; font-size:12px; }
-.vla-checkbox { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:12px; color:#444; }
+.vla-workflow { margin:12px 0 0; padding-left:22px; font-size:12px; color:#555; }
+.vla-workflow li + li { margin-top:4px; }
 .vla-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .vla-stats { display:flex; flex-wrap:wrap; gap:16px; margin-top:12px; padding-top:10px; border-top:1px solid var(--line); font-size:11px; color:#666; }
 .vla-stats strong { font:12px Consolas,monospace; color:#222; margin-left:4px; }

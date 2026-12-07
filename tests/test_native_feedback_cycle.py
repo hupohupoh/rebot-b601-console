@@ -311,7 +311,7 @@ class NativeTeachingTests(TestCase):
             elif msg.get("snapshot", {}).get("state") == "teaching":
                 armed_cycles[0] += 1
                 if armed_cycles[0] >= 2:
-                    stdin.q.put(json.dumps({"id": 2, "action": "disconnect"}))
+                    stdin.q.put(json.dumps({"id": 2, "action": "shutdown"}))
 
         run_session([{"id": 1, "action": "teach"}], drive_safe_gripper)
         self.assertGreaterEqual(armed_cycles[0], 2)
@@ -365,7 +365,7 @@ class NativeTeachingTests(TestCase):
                 elif phase[0] == "close":
                     nxt = next(waypoints, None)
                     if nxt is None:
-                        stdin.q.put(json.dumps({"id": 4, "action": "disconnect"}))
+                        stdin.q.put(json.dumps({"id": 4, "action": "shutdown"}))
                         phase[0] = "done"
                     else:
                         dev.pos_override[7] = nxt * nt.OPEN
@@ -398,7 +398,7 @@ class NativeTeachingTests(TestCase):
             elif msg.get("id") == 3 and msg.get("ok"):
                 phase[0] = "open"
             elif msg.get("id") == 4:
-                stdin.q.put(json.dumps({"id": 5, "action": "disconnect"}))
+                stdin.q.put(json.dumps({"id": 5, "action": "shutdown"}))
             elif "snapshot" in msg and msg["snapshot"].get("state") == "teaching" and phase[0] == "open":
                 nxt = next(waypoints, None)
                 if nxt is not None:

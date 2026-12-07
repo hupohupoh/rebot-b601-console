@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import math
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -25,8 +26,13 @@ DEFAULT_VLA_CONFIG = {
     "control_hz": 30.0,
     "replan_interval": 15,
     "prefetch_lead": 5,
+    "policy_kp_scale": 1.0,
+    "policy_kd_scale": 1.0,
+    "policy_velocity_enabled": True,
+    "policy_torque_cap_nm": 20.0,
+    "policy_speed_limit_rad_s": 1.5,
+    "max_current_offset_deg": 0.0,
     "max_step_delta": 0.05,
-    "max_gripper_step": 0.15,
     "max_initial_jump": 0.35,
     "limit_violation_abort_rad": 0.30,
     "request_timeout_s": 2.0,
@@ -103,8 +109,10 @@ def validate_vla_config(config):
     control_hz = _finite_number(merged["control_hz"], "control_hz", 1.0, 50.0)
     replan_interval = _bounded_int(merged["replan_interval"], "replan_interval", 1, 50)
     prefetch_lead = _bounded_int(merged["prefetch_lead"], "prefetch_lead", 0, max(0, replan_interval - 1))
+    max_current_offset_deg = _finite_number(
+        merged["max_current_offset_deg"], "相对当前角度限幅", 0.0, 30.0
+    )
     max_step_delta = _finite_number(merged["max_step_delta"], "max_step_delta", 0.002, 0.25)
-    max_gripper_step = _finite_number(merged["max_gripper_step"], "max_gripper_step", 0.01, 1.0)
     max_initial_jump = _finite_number(merged["max_initial_jump"], "max_initial_jump", 0.02, 1.5)
     limit_violation_abort_rad = _finite_number(
         merged["limit_violation_abort_rad"], "limit_violation_abort_rad", 0.01, 1.0
@@ -124,6 +132,9 @@ def validate_vla_config(config):
     if type(go_home_first) is not bool:
         raise ControlError("go_home_first 必须为布尔值")
     home_pose = validate_pose(merged["home_pose"])
+    velocity_enabled = merged["policy_velocity_enabled"]
+    if type(velocity_enabled) is not bool:
+        raise ControlError("目标速度开关必须为布尔值")
     return {
         "server_url": server_url,
         "protocol": protocol,
@@ -136,8 +147,13 @@ def validate_vla_config(config):
         "control_hz": round(control_hz, 3),
         "replan_interval": replan_interval,
         "prefetch_lead": prefetch_lead,
+        "policy_kp_scale": _finite_number(merged["policy_kp_scale"], "KP 倍率", 0.5, 20.0),
+        "policy_kd_scale": _finite_number(merged["policy_kd_scale"], "KD 倍率", 0.5, 2.0),
+        "policy_velocity_enabled": velocity_enabled,
+        "policy_torque_cap_nm": _finite_number(merged["policy_torque_cap_nm"], "六轴力矩上限", 1.0, 20.0),
+        "policy_speed_limit_rad_s": _finite_number(merged["policy_speed_limit_rad_s"], "六轴角速度上限", 0.1, 1.5),
+        "max_current_offset_deg": round(max_current_offset_deg, 3),
         "max_step_delta": round(max_step_delta, 4),
-        "max_gripper_step": round(max_gripper_step, 4),
         "max_initial_jump": round(max_initial_jump, 4),
         "limit_violation_abort_rad": round(limit_violation_abort_rad, 4),
         "request_timeout_s": round(request_timeout_s, 3),
@@ -235,7 +251,7 @@ class PolicyClient:
     def health(self, server_url, timeout=2.0):
         base = validate_server_url(server_url)
         last_exc = None
-        for suffix in ("/", "/health"):
+        for suffix in ("/health", "/"):
             req = urllib.request.Request(base + suffix, method="GET")
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -245,7 +261,7 @@ class PolicyClient:
                 raise ControlError("推理服务健康检查返回格式无效")
             except urllib.error.HTTPError as exc:
                 last_exc = exc
-                if exc.code == 404 and suffix == "/":
+                if exc.code == 404 and suffix == "/health":
                     continue
                 raise ControlError(f"推理服务返回 HTTP {exc.code}") from exc
             except (OSError, ValueError) as exc:
@@ -300,9 +316,12 @@ class PolicyClient:
             headers = {"Content-Type": "application/json"}
 
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        sent = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                response_body = resp.read()
+            roundtrip_ms = (time.monotonic() - sent) * 1000
+            data = json.loads(response_body.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace").strip()
             raise ControlError(f"推理请求失败 (HTTP {exc.code}): {detail[:200]}") from exc
@@ -314,6 +333,7 @@ class PolicyClient:
         actions = validate_action_chunk(data.get("actions"))
         return {
             "actions": actions,
-            "inference_s": float(data.get("inference_s") or 0.0),
+            "inference_s": float(data["inference_s"]) if data.get("inference_s") is not None else None,
+            "roundtrip_ms": round(roundtrip_ms, 1),
             "model": str(data.get("model") or config["model_name"]),
         }

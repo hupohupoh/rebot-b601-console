@@ -128,7 +128,8 @@ class CameraHub:
             device.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
             device.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
             device.set(cv2.CAP_PROP_FPS, FPS)
-            device.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            # A single V4L2 buffer drops frames on the Jetson's UVC cameras.
+            device.set(cv2.CAP_PROP_BUFFERSIZE, 4)
             if not device.isOpened():
                 device.release()
                 raise RuntimeError(f"相机 {index} 无法打开")
@@ -301,6 +302,8 @@ class CameraHub:
             return {name: {"connected": self.active and (self.mode == "mock" or
                           (name in self.caches and now - self.caches[name][1] <= .5)),
                           "simulated": self.mode == "mock", "error": self.errors.get(name),
+                          "frame_age_ms": (round(max(0, now - self.caches[name][1]) * 1000, 1)
+                                           if self.active and name in self.caches else None),
                           "capture_fps": self._fps(name),
                           "drops": self.drops.get(name, 0),
                           "reconnects": self.reconnects.get(name, 0)}

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="rebot-token" content="__REBOT_TOKEN__">
+  <meta name="color-scheme" content="dark">
+  <title>reBot B601 · 实机工作台</title>
+  <link rel="stylesheet" href="/monitor.css">
+  <script src="/monitor.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div class="identity"><strong>reBot B601</strong><span>实机工作台</span></div>
+      <div class="top-actions">
+        <span id="machine-state" role="status" data-tone="neutral">正在连接</span>
+        <a href="/">完整控制台 ↗</a>
+      </div>
+    </header>
+
+    <div class="viewbar">
+      <nav class="segments" aria-label="工作台视图">
+        <button id="show-live" type="button" aria-pressed="true">实时</button>
+        <button id="show-replay" type="button" aria-pressed="false">回放</button>
+      </nav>
+      <div class="run-actions">
+        <span id="record-state" role="status" hidden></span>
+        <button id="record-button" type="button" disabled>录像</button>
+        <button id="stop" type="button" class="stop" disabled title="Esc 停止策略">停止</button>
+      </div>
+    </div>
+
+    <section class="views" aria-label="双路相机">
+      <figure>
+        <figcaption><span>前视相机</span><span id="front-status" class="frame-status">等待画面</span></figcaption>
+        <div class="picture">
+          <canvas id="front" role="img" aria-label="前视相机画面"></canvas>
+          <span id="front-empty">等待画面</span>
+        </div>
+      </figure>
+      <figure>
+        <figcaption><span>腕部相机</span><span id="wrist-status" class="frame-status">等待画面</span></figcaption>
+        <div class="picture">
+          <canvas id="wrist" role="img" aria-label="腕部相机画面"></canvas>
+          <span id="wrist-empty">等待画面</span>
+        </div>
+      </figure>
+    </section>
+
+    <section class="joint-panel" aria-labelledby="joint-title">
+      <div class="section-head">
+        <h1 id="joint-title">关节角度</h1>
+        <div class="joint-tools">
+          <span id="feedback-state">等待反馈</span>
+          <button type="button" id="unit" class="compact" aria-label="切换关节角度单位">°</button>
+        </div>
+      </div>
+      <dl id="joints">
+        <div><dt>J1</dt><dd>—</dd></div>
+        <div><dt>J2</dt><dd>—</dd></div>
+        <div><dt>J3</dt><dd>—</dd></div>
+        <div><dt>J4</dt><dd>—</dd></div>
+        <div><dt>J5</dt><dd>—</dd></div>
+        <div><dt>J6</dt><dd>—</dd></div>
+        <div><dt>J7 <small>夹爪</small></dt><dd>—</dd></div>
+      </dl>
+    </section>
+
+    <section id="replay-panel" class="panel" aria-label="录像回放" hidden>
+      <label class="clip-select">录像
+        <select id="recordings"><option value="">正在读取录像</option></select>
+      </label>
+      <div class="transport">
+        <button id="play" type="button" disabled>播放</button>
+        <input id="timeline" type="range" min="0" max="0" step="0.001" value="0" aria-label="回放时间" disabled>
+        <output id="play-time" for="timeline">0:00.0 / 0:00.0</output>
+      </div>
+      <p id="replay-note" role="status" hidden></p>
+    </section>
+
+    <section id="live-panel" class="panel" aria-label="实机控制">
+      <div class="device-actions">
+        <button id="connect" type="button" disabled>连接实机</button>
+        <button id="camera-toggle" type="button" disabled>相机预览</button>
+        <button id="joints-toggle" type="button" disabled>读取关节</button>
+        <button id="clear-error" type="button" disabled>清除报错</button>
+      </div>
+      <form id="inference">
+        <div class="inference-fields">
+          <label>模型
+            <select id="model">
+              <option value="pi05_005000">PI0.5 LoRA</option>
+              <option value="smolvla_005000">SmolVLA 全量微调</option>
+            </select>
+          </label>
+          <label>推理服务
+            <input id="endpoint" type="url" required maxlength="200" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="task-field">任务指令
+            <input id="task" type="text" required maxlength="500" spellcheck="false">
+          </label>
+          <label>最大步数
+            <input id="max-steps" type="number" min="1" max="10000" step="1" required>
+          </label>
+        </div>
+        <div class="inference-actions">
+          <button type="button" id="save-config" disabled>保存配置</button>
+          <button type="button" id="probe" disabled>检测服务</button>
+          <button type="submit" id="start" class="primary" disabled>启动推理</button>
+          <small id="inference-state" role="status"></small>
+        </div>
+      </form>
+    </section>
+
+    <p id="notice" role="status" hidden></p>
+  </main>
+</body>
+</html>

@@ -14,6 +14,7 @@ class FeedbackCycle:
         self.send_gap = send_gap
         self.max_hold_cycles = max_hold_cycles
         self.stamps = {}
+        self.sent_at = {}
         self.received_at = {}
         self.last_frames = {}
         self.held_cycles = {}
@@ -31,7 +32,7 @@ class FeedbackCycle:
         limit = self.max_missed if max_missed is None else max_missed
         window = RECEIVE_BUDGET if budget is None else budget
         end = slot + window
-        sent = {}
+        sent = self.sent_at = {}
         frames = {}
         for motor in self.motors:
             if sent and self.send_gap > 0:

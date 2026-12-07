@@ -84,6 +84,7 @@ class MockControl:
     """Explicit software simulator. It never opens a serial device."""
     def __init__(self):
         self.connected = False
+        self.powered = False
         self.state = "disconnected"
         self.joints = [0, -0.7, -1.0, 0, 0.2, 0, 1]
         self.gripper_target = 1.0
@@ -102,10 +103,26 @@ class MockControl:
 
     def teach(self):
         self._connected()
+        self.powered = True
         self.state = "teaching"
+
+    def enable(self):
+        self._connected()
+        self.powered = True
+        self.gripper_target = self.joints[6]
+        self.state = "hold"
+
+    def disarm(self, supported):
+        self._connected()
+        if supported is not True:
+            raise ControlError("请确认机械臂已得到支撑")
+        self.powered = False
+        self.state = "idle"
 
     def policy_start(self, target=None):
         self._connected()
+        if not self.powered or self.state != "hold":
+            raise ControlError("请先使能机械臂并进入保持")
         self.animation = None
         self.replay_frames = None
         if target is not None:
@@ -130,12 +147,14 @@ class MockControl:
 
     def hold(self):
         self._connected()
-        self.state = "hold"
+        if self.powered:
+            self.state = "hold"
         self.animation = None
         self.replay_frames = None
 
     def disconnect(self):
         self.connected = False
+        self.powered = False
         self.state = "disconnected"
         self.animation = None
         self.replay_frames = None
@@ -162,6 +181,7 @@ class MockControl:
     def replay(self, frames):
         self._connected()
         validate_replay(frames)
+        self.powered = True
         self.animation = None
         self.replay_frames = frames
         self.started = time.monotonic()
@@ -193,7 +213,8 @@ class MockControl:
             self.gripper_target = self.joints[6]
         return {"connected": self.connected, "state": self.state, "joints": list(self.joints),
                 "action": list(self.joints), "gripper_target": self.gripper_target,
-                "feedback_valid": self.connected, "control_hz": 20, "powered": False,
+                "feedback_valid": self.connected, "control_hz": 20, "powered": self.powered,
+                "gravity_drag_ready": self.connected and self.powered and self.state == "teaching",
                 "replay_done": self.replay_done}
 
     def heartbeat(self):
@@ -244,6 +265,11 @@ class HardwareControl:
         self.error = None
         self.snapshot_received = 0.0
         self.history = deque(maxlen=100)
+        self.telemetry_sink = None
+
+    def set_telemetry_sink(self, sink):
+        with self.lock:
+            self.telemetry_sink = sink
 
     def _read(self):
         try:
@@ -264,6 +290,9 @@ class HardwareControl:
                             and not isinstance(sample_stamp, bool)
                         ):
                             self.history.append((float(sample_stamp), dict(self.current)))
+                    cycle = message.get("native_cycle")
+                    if isinstance(cycle, dict) and self.telemetry_sink is not None:
+                        self.telemetry_sink(cycle)
                     pending = self.pending.get(message.get("id"))
                     if pending:
                         pending["reply"] = message
@@ -344,6 +373,12 @@ class HardwareControl:
     def teach(self):
         self._rpc("teach")
 
+    def enable(self):
+        self._rpc("enable")
+
+    def disarm(self, supported):
+        self._rpc("disarm", supported=supported)
+
     def policy_start(self, target=None):
         payload = {"target": validate_pose(target)} if target is not None else {}
         self._rpc("policy_start", **payload)
@@ -389,6 +424,18 @@ class HardwareControl:
             self.log_file.close()
 
 class NativeTeachingControl(HardwareControl):
+    def policy_start_with_gain(self, scale):
+        self._rpc("policy_start", gain_scale=scale)
+
+    def policy_start_with_tuning(self, config):
+        gain = config.get("fixed_gain_scale")
+        self._rpc("policy_start",
+                  kp_scale=config["policy_kp_scale"] if gain is None else gain,
+                  kd_scale=config["policy_kd_scale"] if gain is None else gain,
+                  velocity_enabled=config["policy_velocity_enabled"],
+                  torque_cap_nm=config["policy_torque_cap_nm"],
+                  speed_limit_rad_s=config["policy_speed_limit_rad_s"])
+
     snapshot_stale_seconds = 0.25
 
     def worker_args(self):

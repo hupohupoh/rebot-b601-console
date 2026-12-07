@@ -1,0 +1,113 @@
+.wh-layout {
+  --wh-spacing: clamp(16px, 1.55vw, 25px);
+  display:grid; grid-template-columns:minmax(0,2.25fr) minmax(296px,1fr); gap:clamp(14px,1.4vw,24px);
+  align-items:stretch;
+}
+.wh-observe { display:grid; grid-template-rows:auto 1fr; gap:clamp(14px,1.4vw,24px); min-width:0 }
+.wh-lower { display:grid; grid-template-columns:minmax(190px,.75fr) minmax(0,1.45fr); gap:clamp(14px,1.4vw,24px) }
+.wh-inference,.wh-equipment { display:flex; flex-direction:column }
+.wh-layout .panel-head { padding:16px var(--wh-spacing); min-height:56px }
+.wh-caption { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums }
+.wh-monitor { overflow:hidden }
+.wh-cameras { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin:0 var(--wh-spacing) }
+.wh-camera {
+  position:relative; margin:0; aspect-ratio:16/9; overflow:hidden; isolation:isolate;
+  color:#e1e9ef; background:#1f2931; border:1px solid #1d2830; border-radius:10px;
+}
+.wh-camera canvas { display:block; position:absolute; inset:0; height:100%; width:100%; object-fit:contain; background:#151b20 }
+.wh-viewport-empty {
+  display:grid; align-content:center; justify-items:center; gap:9px; height:100%; font-size:12px; color:#b8c8d2;
+  background-image:linear-gradient(#8ab3ca0b 1px,transparent 1px),linear-gradient(90deg,#8ab3ca0b 1px,transparent 1px),radial-gradient(ellipse at 48% 30%,#2b3943,#1e2830);
+  background-size:24px 24px,24px 24px,100% 100%;
+}
+.wh-camera figcaption { display:flex; justify-content:space-between; align-items:center; position:absolute; inset:auto 0 0; padding:16px 11px 9px; background:linear-gradient(transparent,#101820b8); pointer-events:none; font-size:11px; font-variant-numeric:tabular-nums }
+.wh-camera figcaption b { font-weight:550; font-size:12px; letter-spacing:.04em }
+.wh-telemetry-head { display:flex; justify-content:space-between; align-items:center; padding:18px var(--wh-spacing) 9px }
+.wh-angles { margin:0 var(--wh-spacing) 19px; display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:4px }
+.wh-angles div { border-left:1px solid var(--line); padding-left:clamp(6px,1vw,17px) }
+.wh-angles div:first-child { border:0; padding-left:0 }
+.wh-angles dt,.wh-run-stats dt { font-size:11px; color:var(--muted) }
+.wh-angles dt { font-family:var(--font-mono-source) }
+.wh-angles dd,.wh-run-stats dd { margin:2px 0 0; color:var(--ink); font-weight:550; font-variant-numeric:tabular-nums; white-space:nowrap }
+.wh-angles dd { font-family:var(--font-mono-source); font-size:clamp(13px,1.25vw,21px); letter-spacing:-.05em }
+.wh-device-rows { display:grid; grid-auto-rows:1fr; flex:1; margin:0 var(--wh-spacing) 8px }
+.wh-latency-list { display:grid; margin:0 var(--wh-spacing) 8px }
+.wh-latency-list div { min-height:39px; display:flex; align-items:center; justify-content:space-between; gap:10px; border-top:1px solid var(--line) }
+.wh-latency-list dt { color:var(--muted); font-size:13px }
+.wh-latency-list dd { margin:0; font:500 13px var(--font-mono-source); font-variant-numeric:tabular-nums; white-space:nowrap }
+/* Every row uses the same tracks, including the state and both edges of the action. */
+.wh-device-row { min-height:39px; display:grid; grid-template-columns:minmax(4em,1fr) minmax(7.75em,1.4fr) 7rem; align-items:center; gap:8px; padding:4px 0; border-top:1px solid var(--line); font-size:13px }
+.wh-device-row .btn,.wh-equipment .panel-head .btn { padding:3px 8px; height:30px; font-size:12px }
+.wh-device-row .btn { width:100% }
+.wh-indicator { display:flex; align-items:center; gap:7px; color:var(--muted); white-space:nowrap }
+.wh-indicator::before { content:""; width:6px; height:6px; border-radius:50%; background:#a0a7b1; flex:none }
+.wh-indicator[data-tone="good"]::before { background:#259568 }
+.wh-indicator[data-tone="bad"]::before { background:#c95047 }
+.wh-indicator[data-tone="wait"]::before { background:#bd880f }
+.wh-phase[data-tone="good"] { background:#ecf7f0; color:#207248 }
+.wh-phase[data-tone="bad"] { background:#fff3ef; color:#a73e34 }
+.wh-form { display:grid; gap:15px; padding:0 var(--wh-spacing); font-size:13px }
+.wh-form .field { gap:6px }
+.wh-gpu-picker { display:flex; align-items:center; justify-content:space-between; gap:10px; border-bottom:1px solid var(--line); padding-bottom:12px }
+.wh-gpu-picker .btn { height:30px; font-size:12px }
+.wh-gpu-dialog { margin:auto; width:min(690px,calc(100% - 24px)); color:var(--ink); box-shadow:var(--shadow-lg); max-height:calc(100dvh - 36px) }
+.wh-gpu-dialog .panel-head,.wh-gpu-dialog form { display:flex; justify-content:space-between; gap:12px; padding:14px 20px }
+.wh-gpu-dialog form { justify-content:flex-end }
+.wh-gpu-dialog p { padding:0 20px 12px; font-size:13px }
+.wh-gpu-table { overflow:auto }
+.wh-gpu-table table { font-variant-numeric:tabular-nums; white-space:nowrap }
+.wh-gpu-table td { text-align:right }
+.wh-gpu-table thead th:not(:first-child) { text-align:right }
+.wh-gpu-table tbody th { background:transparent; border-top:0 }
+.wh-gpu-table button { height:29px; min-width:73px; padding-inline:6px; font-size:12px }
+.wh-gpu-dialog::backdrop { background:#10182066 }
+.wh-form select,.wh-form textarea { width:100%; min-width:0; }
+.wh-form textarea { resize:vertical; min-height:85px }
+.wh-targets { border:0; padding:0; margin:0; min-width:0 }
+.wh-targets legend { font-weight:inherit; padding:0; margin:0 0 7px }
+.wh-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px }
+.wh-grid button { font-family:var(--font-mono-source); font-size:12px; font-variant-numeric:tabular-nums; min-height:31px }
+.wh-grid button[aria-pressed="true"] { color:var(--accent); border-color:var(--color-accent-400,var(--accent)); background:var(--color-accent-50,#f1f6ff); box-shadow:inset 0 0 0 1px var(--color-accent-300,#a3bff0) }
+.wh-execute { display:grid; gap:8px; margin-top:auto; padding:20px var(--wh-spacing) 17px }
+.wh-execution-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+.wh-execution-actions .btn { width:100%; height:39px }
+.wh-reason { min-height:18px; font-size:12px; color:var(--muted) }
+.wh-run { width:100%; min-height:39px }
+.wh-run-stats { display:grid; gap:10px; grid-template-columns:repeat(3,minmax(0,1fr)); margin:0 var(--wh-spacing); padding:14px 0 17px; border-top:1px solid var(--line) }
+.wh-run-stats dd { font-size:14px }
+.wh-warning { margin:0 var(--wh-spacing) 16px; border-left:2px solid #d19040; padding:3px 0 3px 9px; font-size:12px; overflow-wrap:anywhere; color:#86561b }
+.wh-disarm { margin:auto; max-width:min(92vw,400px); padding:24px; border:1px solid var(--line); border-radius:16px; color:var(--ink); box-shadow:var(--shadow-lg) }
+.wh-disarm p { margin:10px 0 22px; color:var(--muted) }
+.wh-disarm div { display:flex; justify-content:flex-end; gap:8px }
+.wh-disarm::backdrop { background:#10182066 }
+@media(min-width:761px) and (max-height:820px) {
+  body:has(.wh-layout) .mast-inner { min-height:58px }
+  main:has(.wh-layout) .page-head { margin:16px 0 12px }
+  .wh-camera { width:100%; max-height:26vh }
+  .wh-layout:has(#wh-service-row:not([hidden])) .wh-camera { max-height:23vh }
+  .wh-layout .panel-head { padding-block:10px; min-height:46px }
+  .wh-device-row { min-height:35px; padding-block:2px }
+  .wh-latency-list div { min-height:35px }
+  .wh-telemetry-head { padding-top:12px; padding-bottom:6px }
+  .wh-angles { margin-bottom:14px }
+}
+@media(max-width:1000px) {
+  .wh-layout { grid-template-columns:minmax(0,1.8fr) minmax(250px,1fr) }
+  .wh-angles dd { font-size:13px }
+  .wh-angles div { padding-left:5px }
+}
+@media(max-width:760px) {
+  .wh-layout { grid-template-columns:minmax(0,1fr) }
+  .wh-form { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .wh-targets,.wh-custom,.wh-gpu-picker { grid-column:1/-1 }
+}
+@media(min-width:761px) and (max-width:1080px), (max-width:600px) {
+  .wh-lower { grid-template-columns:1fr }
+}
+@media(max-width:440px) {
+  .wh-layout { --wh-spacing:13px }
+  .wh-angles { grid-template-columns:repeat(4,minmax(0,1fr)); row-gap:10px }
+  .wh-angles div:nth-child(5) { border:0; padding-left:0 }
+  .wh-device-row { grid-template-columns:minmax(4em,.7fr) minmax(8em,1fr) 7.5em; gap:4px; font-size:12px }
+  .wh-cameras { gap:5px }
+}

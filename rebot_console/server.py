@@ -15,16 +15,37 @@ from urllib.parse import parse_qs, urlsplit
 
 from .app import ConsoleApp
 from .devices import discover_cameras
+from .monitor import MonitorRecordings
+from .monitor_recording import MonitorRecorder
+
+
+STATIC_ROUTES = {
+    "/": "workbench.html", "/index.html": "workbench.html",
+    "/teaching": "index.html", "/monitor": "monitor.html",
+    **{"/" + filename: filename for filename in (
+        "styles.css", "app.js", "monitor.css", "monitor.js", "workbench.css",
+        "workbench.js", "workspace-home.js", "home.css", "replay.js", "replay.css",
+        "workspace-settings.js", "settings.css", "workbench-mark.svg", "boardui/controls.css",
+        "boardui/inter-latin.woff2", "boardui/jb-mono-latin.woff2",
+    )},
+}
 
 
 class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def server_close(self):
+        if hasattr(self, "recorder"):
+            self.recorder.stop()
+        super().server_close()
+
 
 def make_server(app, host="127.0.0.1", port=8765):
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("服务只允许绑定本机；请使用 SSH 端口转发")
+    recordings = MonitorRecordings(app.root, app.store)
+    recorder = MonitorRecorder(app)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -40,10 +61,10 @@ def make_server(app, host="127.0.0.1", port=8765):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
-            self.end_headers()
             try:
+                self.end_headers()
                 self.wfile.write(payload)
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 pass
 
         def json(self, obj, status=200):
@@ -53,10 +74,34 @@ def make_server(app, host="127.0.0.1", port=8765):
         def do_GET(self):
             path = urlsplit(self.path).path
             try:
-                if path == "/api/status":
+                if path == "/api/monitor/status":
+                    self.json({"ok": True, "status": app.status(), "monitor_recording": recorder.status()})
+                elif path == "/api/status":
                     self.json({"ok": True, "status": app.status()})
                 elif path == "/api/vla/status":
                     self.json({"ok": True, "vla": app.vla.status(), "vla_config": dict(app.vla_config)})
+                elif path == "/api/vla/gpus":
+                    self.json({"ok": True, **app.vla_gpus()})
+                elif path == "/api/monitor/recordings":
+                    rollout = app.vla.status()
+                    pending = rollout["running"] or rollout["saving_recording"]
+                    clips = recordings.list()
+                    if pending:
+                        clips = [clip for clip in clips if clip["id"] != rollout["recording_id"]]
+                    self.json({"ok": True, "recordings": clips, "pending": pending,
+                               "pending_id": rollout["recording_id"] if pending else None,
+                               "recording_error": rollout["recording_error"]})
+                elif path.startswith("/api/monitor/recordings/"):
+                    parts = path.removeprefix("/api/monitor/recordings/").split("/")
+                    if len(parts) == 2:
+                        recording, frames = recordings.describe(*parts)
+                        self.json({"ok": True, "recording": recording, "frames": frames})
+                    elif len(parts) == 4:
+                        kind, identity, index, camera = parts
+                        payload, content_type = recordings.image(kind, identity, int(index), camera)
+                        self.send_bytes(payload, content_type)
+                    else:
+                        self.json({"ok": False, "error": "页面不存在"}, 404)
                 elif path == "/api/episodes":
                     self.json({"ok": True, "episodes": app.store.list()})
                 elif path.startswith("/api/episodes/"):
@@ -128,17 +173,18 @@ def make_server(app, host="127.0.0.1", port=8765):
                     choices = discover_cameras()
                     self.json({"ok": True, "serial": serial, "cameras": [camera["path"] for camera in choices],
                                "camera_devices": choices, "hardware": app.status()["hardware"]})
-                elif path in ("/", "/index.html", "/styles.css", "/app.js"):
-                    filename = "index.html" if path == "/" else path.lstrip("/")
+                elif path in STATIC_ROUTES:
+                    filename = STATIC_ROUTES[path]
                     static = Path(__file__).parent / "static" / filename
                     if not static.is_file():
                         self.json({"ok": False, "error": "界面文件尚未安装完整"}, 503)
                     else:
                         payload = static.read_bytes()
-                        if filename == "index.html":
+                        if static.suffix == ".html":
                             payload = payload.replace(b"__REBOT_TOKEN__", self.server.token.encode())
                         types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
-                                 ".js": "text/javascript; charset=utf-8"}
+                                 ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml",
+                                 ".woff2": "font/woff2"}
                         self.send_bytes(payload, types[static.suffix])
                 else:
                     self.json({"ok": False, "error": "页面不存在"}, 404)
@@ -171,7 +217,15 @@ def make_server(app, host="127.0.0.1", port=8765):
                 action = message.pop("action")
                 if action in ("demo", "mock_pose") or (action == "connect" and message.get("mode") != "hardware"):
                     raise ValueError("此控制台仅支持实机操作")
-                self.json({"ok": True, "status": app.command(action, **message)})
+                if action == "monitor_record_start":
+                    self.json({"ok": True, "monitor_recording": recorder.start(message.get("follow_vla") is True)})
+                elif action == "monitor_record_stop":
+                    self.json({"ok": True, "monitor_recording": recorder.stop()})
+                elif action == "clear_error":
+                    status = app.command(action, **message)
+                    self.json({"ok": True, "status": status, "monitor_recording": recorder.clear_error()})
+                else:
+                    self.json({"ok": True, "status": app.command(action, **message)})
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 app.last_error = str(exc)
                 self.json({"ok": False, "error": str(exc)}, 400)
@@ -181,6 +235,7 @@ def make_server(app, host="127.0.0.1", port=8765):
 
     server = ConsoleServer((host, port), Handler)
     server.token = secrets.token_urlsafe(32)
+    server.recorder = recorder
     return server
 
 

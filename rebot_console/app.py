@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import math
 import os
 import subprocess
 import threading
@@ -11,24 +12,29 @@ from pathlib import Path
 
 from .cameras import CameraHub, FPS
 from .devices import validate_camera_config
+from .inference_connection import transport_for, verify_transport
+from .inference_service import managed_model, service_command
 from .joint_monitor import JointMonitor
 from .capture_trial import capture_trial
 from .control import (
     ControlError,
     DEFAULT_GRIPPER_CONFIG,
     HardwareControl,
+    JOINT_LIMITS,
     MockControl,
     NativeTeachingControl,
     finite_vector,
     hardware_preflight,
     validate_gripper_config,
 )
+from .monitor import MonitorRecordings
 from .storage import EpisodeStore
 from .vla_client import DEFAULT_VLA_CONFIG, validate_server_url, validate_vla_config
-from .vla_runner import VLARunner
+from .vla_runner import VLARunner, clamp_and_validate_action, initial_target, request_timing
 
 
 DEFAULT_TASK = "Pick up the red block and place it in the tray."
+PROBE_VALID_SECONDS = 60
 
 
 class ConsoleApp:
@@ -57,8 +63,17 @@ class ConsoleApp:
         self.camera_config = {}
         self.gripper_config = dict(DEFAULT_GRIPPER_CONFIG)
         self.vla_config = dict(DEFAULT_VLA_CONFIG)
-        self.vla = VLARunner()
+        self.vla = VLARunner(recording_root=self.root / "vla_recordings")
+        self.vla_preview_result = None
+        self._preview_busy = False
         self.vla_probe_result = None
+        self._probe_sequence = 0
+        self.vla_connection = {"url": None, "connected": False, "connecting": False,
+                               "transport": None, "error": None}
+        self._connection_sequence = 0
+        self._connection_thread = None
+        self.vla_service = None
+        self._service_operation = False
         self._demo_deadline = None
         self.lock = threading.RLock()
         self.stop = threading.Event()
@@ -236,12 +251,14 @@ class ConsoleApp:
             with self.lock:
                 self.last_error = f"{reason}；当前片段已标记中断，不可导出"
             return
-        if snapshot.get("connected") and snapshot.get("state") in ("teaching", "replaying", "policy"):
+        vla_running = self.vla.status()["running"]
+        if snapshot.get("connected") and (vla_running or snapshot.get("state") in ("teaching", "replaying", "policy")):
             if time.monotonic() - last_heartbeat > 3:
-                if snapshot.get("state") == "policy" or self.vla.status()["running"]:
-                    self.vla.stop(emergency=False)
+                if snapshot.get("state") == "policy" or vla_running:
+                    vla_status = self.vla.stop()
                     with self.lock:
-                        self.last_error = "浏览器连接超时，已停止 VLA 并保持"
+                        note = "已停止 VLA 并保持" if vla_status["phase"] == "holding" else "请核对控制器状态"
+                        self.last_error = f"浏览器连接超时，{note}"
                 else:
                     control.hold()
                     self._abort_recording("浏览器连接超时，已停止并保持；此段需重新采集")
@@ -403,7 +420,338 @@ class ConsoleApp:
             with self.lock:
                 self.export_result = {"state": "error", "message": str(exc)}
 
+    def _require_vla_connection(self, url):
+        if not self.vla_connection["connected"] or self.vla_connection["url"] != url:
+            raise ControlError("请先连接所选推理服务器")
+
+    def _connect_vla(self, url):
+        transport = transport_for(url)
+        with self.lock:
+            if self._service_operation:
+                raise ControlError("等待模型服务操作完成")
+            if self.vla.status()["running"]:
+                raise ControlError("请先停止推理再连接服务器")
+            if self._preview_busy:
+                raise ControlError("请等待试推理结束后再连接服务器")
+            if self.vla_connection["connecting"]:
+                raise ControlError("正在连接推理服务器")
+            self._connection_sequence += 1
+            self._probe_sequence += 1
+            self.vla_probe_result = None
+            self.vla_preview_result = None
+            self.vla_service = None
+            self.last_error = None
+            self.vla_connection = {"url": url, "connected": False, "connecting": True,
+                                   "transport": transport, "error": None}
+        try:
+            verify_transport(url, transport, establish=True)
+        except (ControlError, OSError) as exc:
+            with self.lock:
+                self.vla_connection.update(connecting=False, error=str(exc))
+            raise
+        with self.lock:
+            self.vla_connection.update(connecting=False, connected=True)
+            if self._run_background and self._connection_thread is None and not self.stop.is_set():
+                self._connection_thread = threading.Thread(target=self._watch_vla_connection,
+                                                           name="rebot-inference-link", daemon=True)
+                self._connection_thread.start()
+        if managed_model(url):
+            self._refresh_vla_service(url)
+        return self.status()
+
+    def _verify_vla_connection(self, url):
+        with self.lock:
+            self._require_vla_connection(url)
+            sequence = self._connection_sequence
+            transport = self.vla_connection["transport"]
+        try:
+            verify_transport(url, transport)
+        except ControlError as exc:
+            with self.lock:
+                if sequence == self._connection_sequence:
+                    self._connection_sequence += 1
+                    self.vla_connection.update(connected=False, error=str(exc))
+                    self.vla_probe_result = None
+                    self.vla_preview_result = None
+                    self.vla_service = None
+                    self._probe_sequence += 1
+            raise
+
+    def _watch_vla_connection(self):
+        while not self.stop.wait(5):
+            with self.lock:
+                link = self.vla_connection.copy()
+            if link["connected"]:
+                try:
+                    self._verify_vla_connection(link["url"])
+                except ControlError:
+                    pass
+                else:
+                    if managed_model(link["url"]):
+                        self._refresh_vla_service(link["url"])
+
+    def _read_vla_service(self, url, model, remote):
+        active = remote["active"]
+        result = {"url": url, "model_name": model, "owned": remote["owned"],
+                  "phase": {"failed": "error", "inactive": "stopped", "deactivating": "stopping"}.get(active, "starting"),
+                  "error": remote.get("error"), "gpu_uuid": remote.get("gpu_uuid")}
+        health = None
+        if active != "deactivating" and active != "failed":
+            try:
+                sent = time.perf_counter()
+                info = self.vla.client.health(url, timeout=2)
+            except ControlError as exc:
+                if active == "external":
+                    result.update(phase="external", error=str(exc))
+            else:
+                result["phase"] = "ready" if remote["owned"] else "external"
+                health = {"url": url, "ok": True, "info": info, "checked_at": time.monotonic(),
+                          "roundtrip_ms": round((time.perf_counter() - sent) * 1000, 1)}
+                if info.get("model") != model:
+                    result.update(phase="error", error="该端口返回了其他模型")
+                elif (info.get("ok") is False or info.get("ready") is False or info.get("error")
+                      or str(info.get("status", "ready")).lower() not in ("ready", "ok", "healthy", "online", "running")):
+                    result["phase"] = "starting" if remote["owned"] else "external"
+        return result, health
+
+    def _refresh_vla_service(self, url):
+        with self.lock:
+            if (self._service_operation or self._preview_busy or self.vla.status()["running"]
+                    or not self.vla_connection["connected"] or self.vla_connection["url"] != url):
+                return
+            sequence = self._connection_sequence
+            old = self.vla_service
+        model = managed_model(url)
+        try:
+            result, health = self._read_vla_service(url, model, service_command("status", model))
+        except ControlError as exc:
+            result = {"url": url, "model_name": model, "phase": "error", "error": str(exc),
+                      "owned": bool(old and old["url"] == url and old["owned"])}
+            health = None
+        with self.lock:
+            if (sequence == self._connection_sequence and not self._service_operation and not self._preview_busy
+                    and not self.vla.status()["running"] and old is self.vla_service):
+                self.vla_service = result
+                self.vla_probe_result = health
+                if health is None:
+                    self.vla_preview_result = None
+
+    def _manage_vla_service(self, action, payload):
+        url = validate_server_url(payload.get("server_url") or self.vla_config["server_url"])
+        model = payload.get("model_name")
+        if not model or managed_model(url) != model:
+            raise ControlError("该地址和模型未配置远端启停")
+        with self.lock:
+            self._require_vla_connection(url)
+            if self._service_operation or self._preview_busy or self.vla.status()["running"]:
+                raise ControlError("请先停止机械臂运行并等待当前推理结束")
+            previous = self.vla_service or {}
+            self._service_operation = True
+            self._probe_sequence += 1
+            self.vla_probe_result = self.vla_preview_result = None
+            self.last_error = None
+            self.vla_service = {"url": url, "model_name": model, "owned": previous.get("owned", False),
+                                "phase": "starting" if action == "start" else "stopping", "error": None}
+        result = dict(self.vla_service)
+        health = None
+        try:
+            gpu_uuid = payload.get("gpu_uuid") if action == "start" else None
+            remote = service_command(action, model, gpu_uuid) if gpu_uuid is not None else service_command(action, model)
+            result, health = self._read_vla_service(url, model, remote)
+        except ControlError as exc:
+            result.update(phase="error", error=str(exc))
+        finally:
+            with self.lock:
+                self.vla_service = result
+                self.vla_probe_result = health
+                self._service_operation = False
+        return self.status()
+
+    def vla_gpus(self):
+        with self.lock:
+            link = self.vla_connection.copy()
+        model = managed_model(link["url"]) if link["connected"] else None
+        if not model:
+            raise ControlError("请先连接可管理的推理服务器")
+        return {"url": link["url"], "model_name": model, **service_command("gpus", model)}
+
+    def _require_probe(self, cfg):
+        probe = self.vla_probe_result or {}
+        info = probe.get("info") or {}
+        if (not probe.get("ok") or probe.get("url") != cfg["server_url"]
+                or time.monotonic() - probe.get("checked_at", 0) >= PROBE_VALID_SECONDS):
+            raise ControlError("请重新检测所选模型的推理服务")
+        if info.get("model") != cfg["model_name"]:
+            raise ControlError("服务端加载的模型与所选模型不符")
+        if (info.get("ok") is False or info.get("ready") is False or info.get("error")
+                or str(info.get("status", "ready")).lower() not in ("ready", "ok", "healthy", "online", "running")):
+            raise ControlError("推理服务尚未就绪")
+
+    def _policy_preview(self, payload):
+        with self.lock:
+            if self._service_operation or self._preview_busy or self.vla.status()["running"]:
+                raise ControlError("推理请求正在进行")
+            self.vla_preview_result = None
+            self.last_error = None
+            if self.pulse_process or self.recording or (self.trial_result or {}).get("state") == "running":
+                raise ControlError("请先结束当前测试或录制")
+            cfg = validate_vla_config({**self.vla_config, **payload.get("config", {}), "go_home_first": False})
+            if payload.get("require_connection"):
+                self._require_vla_connection(cfg["server_url"])
+            self._require_probe(cfg)
+            _, joints, _, front, wrist = self.vla.start_observation(cfg, self.control, self.cameras)
+            preview = {key: cfg[key] for key in ("model_name", "server_url", "task")}
+            preview.update(phase="pending", error=None, checked_at=time.monotonic(), config=cfg)
+            self.vla_preview_result = preview
+            self._preview_busy = True
+        try:
+            result = self.vla.client.predict(cfg, joints, front[0], wrist[0], reset=True)
+            with self.lock:
+                if self.vla_preview_result is not preview:
+                    raise ControlError("准备状态已改变，请重新试推理")
+                if payload.get("require_connection"):
+                    self._require_vla_connection(cfg["server_url"])
+                self._require_probe(cfg)
+                if result.get("model") and result["model"] != cfg["model_name"]:
+                    raise ControlError("推理响应的模型与所选模型不符")
+                _, current, _, _, _ = self.vla.start_observation(cfg, self.control, self.cameras)
+                clamp_and_validate_action(result["actions"][0], current, cfg, check_initial_jump=True)
+                preview.update(phase="ready", checked_at=time.monotonic(), steps=len(result["actions"]),
+                               **request_timing(result))
+        except Exception as exc:
+            with self.lock:
+                preview.update(phase="error", error=str(exc))
+            raise
+        finally:
+            with self.lock:
+                self._preview_busy = False
+        return self.status()
+
+    def _prepare_recording_replay(self, kind, identity, start_time, end_time):
+        if kind not in ("rollout", "episode") or not isinstance(identity, str) or not identity:
+            raise ControlError("仅支持回放实机推理记录或示教采集片段")
+        if (type(start_time) not in (int, float) or type(end_time) not in (int, float)
+                or not math.isfinite(start_time) or not math.isfinite(end_time)):
+            raise ControlError("起始时间与终止时间必须是有限数值")
+        start_t, end_t = float(start_time), float(end_time)
+        if start_t < 0.0 or end_t <= start_t:
+            raise ControlError("终止时间必须大于起始时间，且起始时间不能小于 0")
+
+        if kind == "rollout":
+            try:
+                entry, directory, log_path = MonitorRecordings(self.root, self.store)._entry("rollout", identity)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from exc
+            marker = directory / "recording.json"
+            if not marker.is_file():
+                marker = directory / "pending.json"
+            info = json.loads(marker.read_text(encoding="utf-8"))
+            if bool(info.get("simulation")) != (self.mode == "mock"):
+                raise ControlError("模拟记录与实机模式不能混用")
+            with log_path.open(encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip() and line.endswith("\n")]
+            if not rows:
+                raise ControlError("所选记录没有可读帧")
+            origin = rows[0]["time"]
+            selected = [
+                row for row in rows
+                if row.get("command") is not None
+                and start_t - 1e-6 <= (row["time"] - origin) <= end_t + 1e-6
+            ]
+            segment = [finite_vector(row["command"], 7) for row in selected]
+            title = entry["title"]
+        else:
+            episode = self.store.get(identity)
+            if (episode.get("status") != "finished" or episode.get("fps") != 30
+                    or bool(episode.get("simulation")) != (self.mode == "mock")):
+                raise ControlError("回放示教片段需要与当前模式匹配的已完成 30 Hz 片段")
+            rows = self.store.read_frames(identity)
+            selected = [
+                row for row in rows
+                if row.get("feedback_valid")
+                and start_t - 1e-6 <= row["timestamp"] <= end_t + 1e-6
+            ]
+            if episode.get("collection_kind") == "teaching":
+                segment = [finite_vector(list(row["state"][:6]) + [float(row["gripper_target"])], 7) for row in selected]
+            else:
+                segment = [
+                    finite_vector(row["action"], 7) if row.get("action")
+                    else finite_vector(list(row["state"][:6]) + [float(row["gripper_target"])], 7)
+                    for row in selected
+                ]
+            title = episode.get("task") or identity
+
+        if len(segment) < 2:
+            raise ControlError("选定时间区间内没有足够的可回放指令帧")
+
+        snap = self.control.snapshot()
+        if not snap.get("connected"):
+            raise ControlError("请先连接机械臂设备")
+        if not snap.get("powered") or snap.get("state") != "hold" or not snap.get("feedback_valid"):
+            raise ControlError("请先使能机械臂并进入保持状态，再开始回放")
+        cur = finite_vector(snap.get("joints"), 7)
+        cur_clamped = [max(lo, min(hi, val)) for val, (lo, hi) in zip(cur[:6], JOINT_LIMITS)]
+        start_pose6 = [max(lo, min(hi, val)) for val, (lo, hi) in zip(segment[0][:6], JOINT_LIMITS)]
+        start_grip = max(0.0, min(1.0, float(segment[0][6])))
+        max_arm_diff = max(abs(b - a) for a, b in zip(cur_clamped, start_pose6))
+        grip_diff = abs(start_grip - cur[6])
+
+        if max_arm_diff > 0.015 or grip_diff > 0.05:
+            ramp_s = max(1.5, min(15.0, max_arm_diff / 0.25))
+            ramp_steps = max(1, int(round(ramp_s * 30)))
+            settle_steps = 15
+            approach = []
+            for idx in range(ramp_steps + settle_steps + 1):
+                u = min(1.0, idx / ramp_steps)
+                s = 0.5 * (1.0 - math.cos(math.pi * u))
+                pose6 = [a + s * (b - a) for a, b in zip(cur_clamped, start_pose6)]
+                grip_v = max(0.0, min(1.0, cur[6] + s * (start_grip - cur[6])))
+                approach.append(pose6 + [grip_v])
+        else:
+            approach = [list(cur_clamped) + [max(0.0, min(1.0, float(cur[6])))]]
+
+        actions = approach + segment
+        if len(actions) > 10000:
+            raise ControlError("回放总步数超过单次上限 (10000 步)，请缩短时间区间")
+        return actions, title, start_t, end_t, cur, f"{kind}:{identity}"
+
     def command(self, action, **payload):
+        if action in ("vla_service_start", "vla_service_stop"):
+            return self._manage_vla_service(action.removeprefix("vla_service_"), payload)
+        if action == "vla_connect":
+            url = validate_server_url(payload.get("server_url") or self.vla_config["server_url"])
+            return self._connect_vla(url)
+        if action in ("vla_probe", "vla_preview", "vla_start") and payload.get("require_connection"):
+            config = payload.get("config")
+            source = config if action != "vla_probe" and isinstance(config, dict) else payload
+            url = validate_server_url(source.get("server_url") or self.vla_config["server_url"])
+            self._verify_vla_connection(url)
+        if action == "vla_probe":
+            # A slow tunnel must not block heartbeats or a stop command.
+            with self.lock:
+                self.last_error = None
+                if self._service_operation or self.vla.status()["running"]:
+                    raise ControlError("请先停止推理再检测服务")
+                checked_url = validate_server_url(payload.get("server_url") or self.vla_config["server_url"])
+                if payload.get("require_connection"):
+                    self._require_vla_connection(checked_url)
+                timeout = min(2.0, float(self.vla_config["request_timeout_s"]))
+                self._probe_sequence += 1
+                sequence = self._probe_sequence
+            try:
+                sent = time.perf_counter()
+                info = self.vla.client.health(checked_url, timeout=timeout)
+                result = {"ok": True, "info": info, "roundtrip_ms": round((time.perf_counter() - sent) * 1000, 1)}
+            except ControlError as exc:
+                result = {"ok": False, "error": str(exc)}
+            with self.lock:
+                if sequence == self._probe_sequence:
+                    self.vla_probe_result = dict(result, url=checked_url, checked_at=time.monotonic())
+            if not result["ok"]:
+                raise ControlError(result["error"])
+            return self.status()
+        if action == "vla_preview":
+            return self._policy_preview(payload)
         if action == "heartbeat":
             with self.lock:
                 self.last_heartbeat = time.monotonic()
@@ -414,6 +762,7 @@ class ConsoleApp:
             return self.status()
         if action == "gripper":
             with self.lock:
+                self.vla_preview_result = None
                 self.last_error = None
                 if self.pulse_process:
                     raise ControlError("请等待重力补偿测试结束")
@@ -476,6 +825,10 @@ class ConsoleApp:
             return self.status()
         with self.lock:
             self.last_error = None
+            if action in ("connect", "disconnect", "enable", "disarm", "teach", "hold", "vla_configure",
+                          "vla_stop", "replay", "record_start", "mock_pose", "demo", "gripper_config",
+                          "configure", "front_exposure"):
+                self.vla_preview_result = None
             if self.pulse_process:
                 if action == "hold":
                     self.pulse_process.stdin.close()
@@ -524,19 +877,14 @@ class ConsoleApp:
                               and not self.control.snapshot().get("connected"))
             if action in ("connect", "demo") and self.joint_monitor.snapshot()["active"]:
                 raise ControlError("请先关闭关节反馈")
-            direct_teach = action == "teach" and self.native_config and not self.control.snapshot()["connected"]
-            if direct_teach and (self.recording or (self.trial_result or {}).get("state") == "running"):
-                raise ControlError("请先结束当前采集")
-            if direct_teach and self.joint_monitor.snapshot()["active"]:
-                self.joint_monitor.stop()
             if preview_active and action in ("connect", "demo"):
                 raise ControlError("请先关闭相机预览")
-            if action == "connect" or direct_teach:
+            if action == "connect":
                 if self.recording:
                     raise ControlError("当前片段尚未结束，不能重连或切换数据来源")
                 if self.control.snapshot().get("connected"):
                     raise ControlError("设备已连接，请先断开再切换模式")
-                mode = "hardware" if direct_teach else payload.get("mode", "mock")
+                mode = payload.get("mode", "mock")
                 if mode not in ("mock", "hardware"):
                     raise ControlError("未知设备模式")
                 if mode == "hardware":
@@ -559,9 +907,6 @@ class ConsoleApp:
                 self.last_heartbeat = time.monotonic()
                 if not preview_active:
                     self.cameras.start(mode, self.camera_config)
-                if direct_teach:
-                    self.control.teach()
-                    self.last_heartbeat = time.monotonic()
             elif action == "front_exposure":
                 self.cameras.set_front_exposure(payload.get("value"))
             elif action == "joint_preview":
@@ -582,35 +927,110 @@ class ConsoleApp:
             elif action == "disconnect":
                 if self.recording:
                     raise ControlError("请先结束录制")
+                if self.control.snapshot().get("powered"):
+                    raise ControlError("请停止并保持，支撑机械臂后先失能，再断开设备")
                 self.control.disconnect()
                 self.control.close()
                 self.cameras.close()
+            elif action == "enable":
+                snapshot = self.control.snapshot()
+                if not snapshot.get("connected"):
+                    raise ControlError("请先连接机械臂设备")
+                if snapshot.get("powered") or snapshot.get("state") not in ("idle", "hold"):
+                    raise ControlError("当前状态不能使能")
+                if not snapshot.get("feedback_valid"):
+                    raise ControlError(snapshot.get("error") or "请先确认关节反馈正常")
+                self.control.enable()
+                self.last_heartbeat = time.monotonic()
+            elif action == "disarm":
+                if payload.get("supported") is not True:
+                    raise ControlError("请确认机械臂已得到支撑")
+                snapshot = self.control.snapshot()
+                if self.recording or not snapshot.get("connected") or not snapshot.get("powered") or snapshot.get("state") not in ("hold", "fault"):
+                    raise ControlError("请先停止并保持，再失能")
+                self.control.disarm(supported=True)
             elif action == "teach":
-                if self.recording or self.control.snapshot().get("state") in ("replaying", "policy"):
+                snapshot = self.control.snapshot()
+                if payload.get("require_hold") and not (
+                    snapshot.get("connected") and snapshot.get("powered") and snapshot.get("feedback_valid")
+                    and snapshot.get("state") == "hold" and not snapshot.get("error")
+                ):
+                    raise ControlError("进入重力补偿前，请先使能并确认机械臂保持、反馈有效")
+                if self.recording or snapshot.get("state") in ("replaying", "policy"):
                     raise ControlError("请先停止当前录制、回放或 VLA 执行")
+                if self.mode == "hardware" and (not snapshot.get("connected") or not snapshot.get("powered")):
+                    raise ControlError("请连接机械臂并先使能")
                 self.control.teach()
                 self.last_heartbeat = time.monotonic()
             elif action == "hold":
-                if self.vla.status()["running"] or self.control.snapshot().get("state") == "policy":
-                    self.vla.stop(emergency=True)
+                if self.vla.status()["running"]:
+                    self.vla.stop()
                 elif self.control.snapshot().get("connected"):
                     self.control.hold()
                 self._finish_recording()
             elif action == "vla_configure":
+                if self.vla.status()["running"]:
+                    raise ControlError("请停止当前策略后再保存执行参数")
                 source = payload.get("config") if isinstance(payload.get("config"), dict) else payload
-                cfg = validate_vla_config({**self.vla_config, **source})
+                cfg = validate_vla_config({**self.vla_config, **source, "go_home_first": False})
                 self.vla_config = cfg
                 self._save_settings()
-            elif action == "vla_probe":
-                target_url = payload.get("server_url") or self.vla_config["server_url"]
-                checked_url = validate_server_url(target_url)
-                timeout = min(2.0, float(self.vla_config["request_timeout_s"]))
-                try:
-                    info = self.vla.client.health(checked_url, timeout=timeout)
-                    self.vla_probe_result = {"ok": True, "url": checked_url, "info": info}
-                except ControlError as exc:
-                    self.vla_probe_result = {"ok": False, "url": checked_url, "error": str(exc)}
-                    raise
+            elif action == "baseline_start":
+                if (self.recording or self.joint_monitor.snapshot()["active"]
+                        or (self.trial_result or {}).get("state") == "running"
+                        or self._service_operation or self._preview_busy):
+                    raise ControlError("请先结束录制、读数预览和试推理")
+                episode = self.store.get(payload.get("id"))
+                if (episode.get("status") != "finished" or episode.get("collection_kind") != "teaching"
+                        or episode.get("fps") != 30 or episode.get("simulation") != (self.mode == "mock")):
+                    raise ControlError("固定轨迹需要与当前模式匹配的已完成 30 Hz 示教片段")
+                seconds = payload.get("seconds")
+                if type(seconds) not in (float, int) or not 0 < seconds <= min(300, episode["duration"]):
+                    raise ControlError("固定轨迹时长无效")
+                frames = [row for row in self.store.read_frames(episode["id"]) if row["timestamp"] <= seconds]
+                if len(frames) < 2 or any(
+                    not row.get("feedback_valid") or abs(row["timestamp"] - index / 30) > 0.001
+                    for index, row in enumerate(frames)
+                ) or seconds - frames[-1]["timestamp"] >= 1 / 30 + 0.001:
+                    raise ControlError("选定示教区间的序列或关节反馈不完整")
+                actions = [list(row["state"][:6]) + [row["gripper_target"]] for row in frames]
+                cfg = {**self.vla_config, "task": f"固定轨迹 · {episode['task']} · {seconds:g} s",
+                       "fixed_initial_state": frames[0]["state"]}
+                rate = payload.get("replay_hz", 30)
+                if type(rate) is not int or rate not in (5, 30):
+                    raise ControlError("固定轨迹支持 5 或 30 Hz")
+                if rate == 5:
+                    actions = actions[::6]
+                    cfg.update(control_hz=5, fixed_replay_rate_override=True,
+                               max_step_delta=min(0.25, cfg["max_step_delta"] * 6))
+                if "velocity_enabled" in payload:
+                    cfg["policy_velocity_enabled"] = payload["velocity_enabled"]
+                if "gain_scale" in payload:
+                    cfg["fixed_gain_scale"] = payload["gain_scale"]
+                self.vla_preview_result = None
+                self.last_heartbeat = time.monotonic()
+                self.vla.start(cfg, self.control, self.cameras,
+                               fixed_actions=actions, source_episode=episode["id"])
+            elif action == "replay_recording_start":
+                if (self.recording or self.joint_monitor.snapshot()["active"]
+                        or (self.trial_result or {}).get("state") == "running"
+                        or self._service_operation or self._preview_busy):
+                    raise ControlError("请先结束录制、读数预览和试推理")
+                actions, title, start_t, end_t, cur_joints, source_tag = self._prepare_recording_replay(
+                    payload.get("kind"),
+                    payload.get("id"),
+                    payload.get("start_time"),
+                    payload.get("end_time"),
+                )
+                cfg = {
+                    **self.vla_config,
+                    "task": f"指令回放 · {title} · {start_t:g}–{end_t:g} s",
+                    "fixed_initial_state": cur_joints,
+                }
+                self.vla_preview_result = None
+                self.last_heartbeat = time.monotonic()
+                self.vla.start(cfg, self.control, self.cameras,
+                               fixed_actions=actions, source_episode=source_tag)
             elif action == "vla_start":
                 if (self.recording or self.joint_monitor.snapshot()["active"]
                         or (self.trial_result or {}).get("state") == "running"
@@ -619,13 +1039,42 @@ class ConsoleApp:
                 override = payload.get("config") if isinstance(payload.get("config"), dict) else {
                     k: v for k, v in payload.items() if k in DEFAULT_VLA_CONFIG
                 }
-                cfg = validate_vla_config({**self.vla_config, **override})
+                cfg = validate_vla_config({**self.vla_config, **override, "go_home_first": False})
+                if payload.get("require_connection"):
+                    self._require_vla_connection(cfg["server_url"])
+                if payload.get("require_probe"):
+                    self._require_probe(cfg)
+                if self._service_operation or self._preview_busy:
+                    raise ControlError("等待当前试推理结束")
+                if payload.get("require_preview"):
+                    preview = self.vla_preview_result
+                    if (not preview or preview["phase"] != "ready" or preview["config"] != cfg
+                            or time.monotonic() - preview["checked_at"] >= PROBE_VALID_SECONDS):
+                        raise ControlError("请按当前模型、任务和姿态重新试推理")
+                self.vla_preview_result = None
                 self.vla_config = cfg
                 self._save_settings()
                 self.last_heartbeat = time.monotonic()
                 self.vla.start(cfg, self.control, self.cameras)
             elif action == "vla_stop":
-                self.vla.stop(emergency=False)
+                self.vla.stop()
+            elif action == "clear_error":
+                snapshot = self.control.snapshot()
+                if snapshot.get("powered"):
+                    raise ControlError("请先结束使能，再清除报错")
+                if snapshot.get("state") == "fault":
+                    process = getattr(self.control, "process", None)
+                    if snapshot.get("connected") or (process and process.poll() is None):
+                        raise ControlError("请先断开故障设备，再清除报错")
+                    log = getattr(self.control, "log_file", None)
+                    if log is not None:
+                        log.close()
+                    self.control = MockControl()
+                    self.mode = "mock"
+                    self._reported_fault = None
+                self.vla.clear_error()
+                if self.vla_probe_result and not self.vla_probe_result["ok"]:
+                    self.vla_probe_result = None
             elif action == "record_start":
                 self._start_recording(payload.get("task", self.task))
                 self.last_heartbeat = time.monotonic()
@@ -742,16 +1191,34 @@ class ConsoleApp:
             export_result = self.export_result
             record_fps = self.record_fps
             task = self.task
+            preview = self.vla_preview_result
+            if preview:
+                preview = {k: v for k, v in preview.items() if k != "config"}
+                preview["fresh"] = (preview["phase"] == "ready" and
+                                    time.monotonic() - preview["checked_at"] < PROBE_VALID_SECONDS)
             vla_config = dict(self.vla_config)
             vla_probe_result = self.vla_probe_result
+            vla_connection = self.vla_connection.copy()
+            vla_service = self.vla_service
+            if vla_probe_result:
+                vla_probe_result = dict(vla_probe_result, fresh=time.monotonic() - vla_probe_result["checked_at"] < PROBE_VALID_SECONDS)
         snapshot = control.snapshot()
+        pose_error = None
+        if snapshot.get("feedback_valid") and snapshot.get("state") == "hold":
+            try:
+                initial_target(snapshot.get("joints"), vla_config)
+            except ControlError as exc:
+                pose_error = str(exc)
+        stamp = snapshot.get("sample_timestamp")
+        if snapshot.get("feedback_valid") and isinstance(stamp, (int, float)):
+            snapshot["feedback_age_ms"] = round(max(0, time.monotonic() - stamp) * 1000, 1)
         hardware = hardware_preflight(self.hardware_config_path, self.allow_hardware)
         if self.native_config:
             hardware = {"ready": True, "missing": [], "backend": "dmcan"}
         hardware.pop("config", None)
         return {**snapshot, "mode": mode, "recording": recording,
                 "joint_preview": self.joint_monitor.snapshot(),
-                "capture_test": trial_result,
+                "capture_test": trial_result, "vla_preview": preview,
                 "gravity_pulse": {"enabled": self.allow_hardware, "running": pulse_running,
                                   "message": pulse_message},
                 "camera_preview": self.cameras.active and self.cameras.mode == "hardware" and not snapshot.get("connected"),
@@ -761,8 +1228,9 @@ class ConsoleApp:
                 "episodes_count": self.store.count(), "notices": notices,
                 "hardware": hardware, "last_error": last_error,
                 "export_result": export_result, "record_fps": record_fps, "task": task,
-                "vla_config": vla_config, "vla": self.vla.status(),
-                "vla_probe": vla_probe_result}
+                "vla_config": vla_config, "vla_pose_error": pose_error, "vla": self.vla.status(),
+                "vla_probe": vla_probe_result, "vla_connection": vla_connection,
+                "vla_service": vla_service}
 
     def _watch_pulse(self, proc):
         with proc.stdout:
@@ -797,11 +1265,14 @@ class ConsoleApp:
         if proc:
             proc.wait(timeout=20)
         self.stop.set()
+        if self._connection_thread:
+            self._connection_thread.join(timeout=6)
         if self.thread:
             self.thread.join(timeout=2)
         with self.lock:
-            self.vla.stop(emergency=False)
+            self.vla.stop()
         self._abort_recording("服务结束，录制未正常完成")
+        self.vla.drain_recordings()
         self._stop_writer()
         with self.lock:
             self.control.close()

@@ -143,6 +143,8 @@ class SDKWorker:
         with self.lock:
             return dict(joints=list(self.joints),
                         feedback_valid=self.feedback_valid and self.state != 'fault',
+                        gravity_drag_ready=bool(self.powered and self.feedback_valid and self.state == 'teaching'
+                                                and self.sample_timestamp - self.transition_start >= self.config['transition_seconds']),
                         sample_timestamp=self.sample_timestamp,
                         feedback_timestamp=self.feedback_timestamp,
                         feedback_timestamp_clock=self.config['feedback_timestamp']['clock'],
@@ -300,6 +302,9 @@ class SDKWorker:
             if action == 'disarm':
                 if request.get('supported') is not True:
                     raise ValueError('断力矩前必须明确确认机械臂已得到支撑')
+                with self.lock:
+                    if not self.connected or not self.powered or self.state not in ('hold', 'fault'):
+                        raise ValueError('请先停止并保持，再失能')
                 # Joining an SDK loop under self.lock can deadlock its callback.
                 if self.robot is not None:
                     self.robot.stop_control_loop()
@@ -307,7 +312,7 @@ class SDKWorker:
                     for motor in self.robot._motor_map.values():
                         motor.disable()
                     self.powered = False
-                    self.state = 'hold'
+                    self.state = 'idle'
                     self.replay = None
             else:
                 with self.lock:
@@ -316,7 +321,7 @@ class SDKWorker:
                             if self.robot is None:
                                 self.robot, self.gravity = load_sdk(self.config)
                             self.robot.connect()
-                            self.connected, self.state = True, 'hold'
+                            self.connected, self.state = True, 'idle'
                             self.poll()
                             self.gripper_target = self.gripper_effective = self.joints[6]
                     elif action in ('disconnect', 'shutdown'):
@@ -331,13 +336,18 @@ class SDKWorker:
                     else:
                         if not self.connected:
                             raise ValueError('请先连接硬件')
-                        if action == 'teach':
+                        if action == 'enable':
+                            if self.powered or self.state != 'idle':
+                                raise ValueError('当前状态不能使能')
+                            self._enable()
+                        elif action == 'teach':
                             self._enable()
                             self._hold()
                             self.state = 'teaching'
                             self.transition_start = self.clock()
                         elif action == 'policy_start':
-                            self._enable()
+                            if not self.powered or self.state != 'hold':
+                                raise ValueError('请先使能机械臂并进入保持')
                             self._hold()
                             if request.get('target') is not None:
                                 target = vector(request.get('target'), 7, 'target')
@@ -365,8 +375,6 @@ class SDKWorker:
                                 except Exception:
                                     self._hold(read=False)
                                     raise
-                            else:
-                                self._hold()
                         elif action == 'gripper':
                             value = number(request.get('value'), 'gripper')
                             if not 0 <= value <= 1:

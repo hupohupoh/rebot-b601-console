@@ -1,0 +1,118 @@
+:root {
+  color-scheme: dark;
+  --background: #141715;
+  --panel: #1b201d;
+  --screen: #0c0f0d;
+  --line: #3a433d;
+  --text: #edf1eb;
+  --muted: #a8b6ab;
+  --accent: #bce683;
+  --active: #d9f2b8;
+  --red: #f19a87;
+  --mono: "IBM Plex Mono", "Cascadia Code", Consolas, monospace;
+  font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  font-size: 14px;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--background); color: var(--text); }
+main { width: min(1320px, 100%); margin: 0 auto; padding: 0 28px 28px; }
+a { color: var(--muted); text-decoration-color: #637166; text-underline-offset: 4px; }
+a:hover { color: var(--text); }
+button, input, select { font: inherit; }
+button, input:not([type="range"]), select {
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--text);
+  min-height: 36px;
+}
+button { padding: 6px 13px; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+button:disabled { opacity: .48; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.top, .viewbar, .top-actions, .identity, .run-actions, .section-head, .joint-tools,
+.device-actions, .inference-actions, .transport, figcaption {
+  display: flex;
+  align-items: center;
+}
+.top { min-height: 72px; border-bottom: 1px solid var(--line); justify-content: space-between; gap: 18px; }
+.identity { gap: 12px; }
+.identity strong { font: 600 19px/1 var(--mono); letter-spacing: -.055em; white-space: nowrap; }
+.identity span { border-left: 1px solid var(--line); padding-left: 12px; color: var(--muted); }
+.top-actions { gap: 18px; }
+#machine-state { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+#machine-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+#machine-state[data-tone="live"] { color: var(--accent); }
+#machine-state[data-tone="fault"] { color: var(--red); }
+#machine-state[data-tone="neutral"] { color: var(--muted); }
+
+.viewbar { justify-content: space-between; gap: 12px; margin: 16px 0 12px; }
+.segments { display: flex; background: var(--screen); border: 1px solid var(--line); border-radius: 6px; padding: 3px; }
+.segments button { border: 0; border-radius: 3px; background: transparent; color: var(--muted); padding: 3px 19px; min-height: 31px; }
+.segments button[aria-pressed="true"] { background: var(--accent); color: #172415; font-weight: 700; }
+.run-actions { gap: 8px; }
+#record-state { color: var(--red); font-family: var(--mono); }
+.stop { border-color: #683f35; color: var(--red); }
+.stop:not(:disabled) { background: #572c24; color: #ffddd4; }
+
+.views { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+figure { min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
+figcaption { justify-content: space-between; gap: 6px; min-height: 38px; padding: 8px 12px; }
+.frame-status, #feedback-state { font: 12px/1.5 var(--mono); color: var(--muted); }
+.picture { aspect-ratio: 16 / 9; position: relative; display: grid; place-items: center; overflow: hidden; background: var(--screen); }
+.picture span { position: absolute; color: var(--muted); }
+.picture canvas { width: 100%; height: 100%; min-width: 0; display: block; object-fit: contain; }
+
+.joint-panel { margin-top: 14px; }
+.section-head { min-height: 34px; justify-content: space-between; }
+h1 { margin: 0; font-weight: 600; font-size: 15px; }
+.joint-tools { gap: 10px; }
+.compact { min-height: 26px; padding: 2px 10px; font: 12px/1.5 var(--mono); }
+dl { margin: 5px 0 0; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--panel); }
+dl div { padding: 10px 12px; }
+dl div + div { border-left: 1px solid var(--line); }
+dt { color: var(--muted); display: flex; align-items: baseline; gap: 6px; font: 12px/1.2 var(--mono); }
+dt small { font: 11px/1.2 "Microsoft YaHei UI", sans-serif; }
+dd { margin: 5px 0 0; font: 500 clamp(14px, 2vw, 24px)/1.25 var(--mono); font-variant-numeric: tabular-nums; }
+
+.panel { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; }
+.device-actions { flex-wrap: wrap; gap: 7px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.device-actions button:first-child { margin-right: 3px; }
+#inference { margin-top: 12px; }
+.inference-fields { display: grid; grid-template-columns: minmax(145px, .8fr) minmax(180px, 1fr) minmax(190px, 2fr) 78px; gap: 10px; }
+label { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
+label input, label select { min-width: 0; width: 100%; padding: 6px 8px; background: var(--background); }
+#endpoint, #task, #max-steps { font-family: var(--mono); }
+.inference-actions { margin-top: 9px; gap: 8px; flex-wrap: wrap; }
+.primary { background: var(--accent); color: #16231a; border-color: var(--accent); font-weight: 700; }
+.primary:hover:not(:disabled) { background: var(--active); }
+#inference-state { color: var(--muted); font: 12px/1.5 var(--mono); }
+#notice, #replay-note { margin: 12px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+#notice[data-tone="fault"] { color: var(--red); }
+.transport { margin-top: 10px; gap: 12px; }
+.transport output { color: var(--muted); font: 12px/1.5 var(--mono); white-space: nowrap; }
+input[type="range"] { min-width: 0; flex: 1; accent-color: var(--accent); cursor: pointer; }
+
+@media (max-width: 760px) {
+  main { padding: 0 14px 18px; }
+  .top { min-height: 64px; }
+  .top-actions { gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .identity span { display: none; }
+  .views { gap: 8px; }
+  figcaption { padding-inline: 7px; font-size: 12px; }
+  .frame-status { font-size: 10px; }
+  dl div { padding: 8px 5px; }
+  dt small { display: none; }
+  .inference-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .task-field { grid-column: 1 / -1; }
+}
+
+@media (max-width: 430px) {
+  .views { grid-template-columns: 1fr; }
+  .picture { aspect-ratio: 16 / 8; }
+  dd { font-size: 12px; }
+  .transport { gap: 6px; }
+}

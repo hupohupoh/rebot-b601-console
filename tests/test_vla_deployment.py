@@ -59,6 +59,10 @@ class VLAConfigAndClientTests(unittest.TestCase):
         base = validate_vla_config({})
         self.assertEqual(base["server_url"], DEFAULT_VLA_CONFIG["server_url"])
         self.assertEqual((base["image_width"], base["image_height"]), (1280, 720))
+        scaled = validate_vla_config({"policy_kp_scale": 20.0, "policy_kd_scale": 2.0, "max_current_offset_deg": 1.0})
+        self.assertEqual((scaled["policy_kp_scale"], scaled["policy_kd_scale"], scaled["max_current_offset_deg"]), (20.0, 2.0, 1.0))
+        self.assertEqual(base["max_current_offset_deg"], 0.0)
+        self.assertEqual(validate_vla_config({"max_current_offset_deg": 30.0})["max_current_offset_deg"], 30.0)
         for bad in (
             {"server_url": "ftp://127.0.0.1:18065"},
             {"server_url": "http://127.0.0.1:18065\n"},
@@ -67,6 +71,12 @@ class VLAConfigAndClientTests(unittest.TestCase):
             {"control_hz": 0},
             {"control_hz": 120},
             {"replan_interval": 5, "prefetch_lead": 5},
+            {"policy_kp_scale": 0.4},
+            {"policy_kp_scale": 20.1},
+            {"policy_kd_scale": 0.4},
+            {"policy_kd_scale": 2.1},
+            {"max_current_offset_deg": -0.1},
+            {"max_current_offset_deg": 30.1},
             {"max_step_delta": 0.9},
             {"max_step_delta": 0.0},
             {"camera_stale_grace_s": 2.0, "camera_lost_hold_s": 1.0},
@@ -142,14 +152,14 @@ class VLAConfigAndClientTests(unittest.TestCase):
 
 class VLASafetyGuardTests(unittest.TestCase):
     def test_delta_clamping_and_gripper_bounds(self):
-        cfg = validate_vla_config({"max_step_delta": 0.05, "max_gripper_step": 0.2, "max_initial_jump": 0.3})
+        cfg = validate_vla_config({"max_step_delta": 0.05, "max_initial_jump": 0.3})
         prev = [0.0, -0.7, -1.0, 0.0, 0.2, 0.0, 0.8]
         raw = [0.25, -0.7, -1.0, 0.0, 0.2, 0.0, -0.3]
 
         safe, clamped = clamp_and_validate_action(raw, prev, cfg, check_initial_jump=True)
         self.assertTrue(clamped)
         self.assertAlmostEqual(safe[0], 0.05)
-        self.assertAlmostEqual(safe[6], 0.6)
+        self.assertEqual(safe[6], 0.0)
 
     def test_initial_jump_and_severe_limit_violation_abort(self):
         cfg = validate_vla_config({"max_step_delta": 0.05, "max_initial_jump": 0.2, "limit_violation_abort_rad": 0.25})
@@ -164,8 +174,96 @@ class VLASafetyGuardTests(unittest.TestCase):
         with self.assertRaises(ControlError):
             clamp_and_validate_action([math.nan, -0.7, -1.0, 0.0, 0.2, 0.0, 1.0], prev, cfg)
 
+    def test_current_offset_clamp_limits_command_around_measured_joints(self):
+        cfg = validate_vla_config({"max_step_delta": 0.25, "max_initial_jump": 0.5, "max_current_offset_deg": 1.0})
+        current = [0.10, -0.005, -1.0, 0.0, 0.2, 0.0, 0.5]
+        prev = [0.20, -0.005, -1.0, 0.0, 0.2, 0.0, 0.5]
+        raw = [0.35, 0.05, -1.25, 0.0, 0.2, 0.0, 1.0]
+
+        safe, clamped = clamp_and_validate_action(raw, prev, cfg, current_joints=current)
+        limit_rad = math.radians(1.0)
+        self.assertTrue(clamped)
+        self.assertAlmostEqual(safe[0], current[0] + limit_rad, places=6)
+        self.assertAlmostEqual(safe[1], 0.0, places=6)  # Clamped to J2 upper joint limit 0.0
+        self.assertAlmostEqual(safe[2], current[2] - limit_rad, places=6)
+
+        disabled_cfg = validate_vla_config({"max_step_delta": 0.25, "max_current_offset_deg": 0.0})
+        safe_unclamped, _ = clamp_and_validate_action(raw, prev, disabled_cfg, current_joints=current)
+        self.assertAlmostEqual(safe_unclamped[0], 0.35, places=6)
+        self.assertAlmostEqual(safe_unclamped[2], -1.25, places=6)
+
+    def test_rollout_enforces_max_current_offset_deg(self):
+        class JumpBackend(MockPolicyBackend):
+            def predict(self, obs):
+                base = np.asarray(obs["state"], dtype=np.float32)
+                chunk = np.tile(base[None, :], (10, 1))
+                chunk[:, 0] = base[0] + 0.15
+                return chunk
+
+        server = make_policy_http_server(JumpBackend(), host="127.0.0.1", port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        temp = tempfile.TemporaryDirectory()
+        app = ConsoleApp(temp.name, run_background=False)
+        try:
+            app.command("connect", mode="mock")
+            app.command("enable")
+            app.command("vla_start", config={
+                "server_url": f"http://127.0.0.1:{server.server_port}",
+                "control_hz": 40.0,
+                "max_step_delta": 0.25,
+                "max_current_offset_deg": 1.0,
+                "max_steps": 3,
+            })
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and app.vla.status()["running"]:
+                time.sleep(0.02)
+            app.vla.drain_recordings()
+            rec_id = app.vla.status()["recording_id"]
+            rec_dir = Path(temp.name) / "vla_recordings" / rec_id
+            info = json.loads((rec_dir / "recording.json").read_text(encoding="utf-8"))
+            self.assertEqual(info["max_current_offset_deg"], 1.0)
+            frames = [json.loads(line) for line in (rec_dir / "frames.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            cmd_frames = [f for f in frames if f.get("command") is not None]
+            self.assertEqual(len(cmd_frames), 3)
+            limit_rad = math.radians(1.0)
+            for f in cmd_frames:
+                self.assertLessEqual(abs(f["command"][0] - f["joints"][0]), limit_rad + 1e-6)
+        finally:
+            app.close()
+            temp.cleanup()
+            server.shutdown()
+            server.server_close()
+
 
 class VLARunnerLifecycleTests(unittest.TestCase):
+    def test_workbench_probe_binds_ready_model_url_and_freshness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = ConsoleApp(directory, run_background=False)
+            self.addCleanup(app.close)
+            app.command("connect", mode="mock")
+            app.command("enable")
+            health = {"status": "ready", "model": "other"}
+            app.vla.client = SimpleNamespace(health=lambda *_, **__: dict(health))
+            with self.assertRaisesRegex(ControlError, "重新检测"):
+                app.command("vla_start", require_probe=True)
+            app.command("vla_probe")
+            with self.assertRaisesRegex(ControlError, "模型与所选模型不符"):
+                app.command("vla_start", require_probe=True)
+            health.update(model=app.vla_config["model_name"], status="loading")
+            app.command("vla_probe")
+            with self.assertRaisesRegex(ControlError, "尚未就绪"):
+                app.command("vla_start", require_probe=True)
+            health.update(status="ready")
+            app.command("vla_probe", server_url="http://localhost:18067")
+            with self.assertRaisesRegex(ControlError, "重新检测"):
+                app.command("vla_start", require_probe=True)
+            app.command("vla_probe")
+            app.vla_probe_result["checked_at"] -= 61
+            self.assertFalse(app.status()["vla_probe"]["fresh"])
+            with self.assertRaisesRegex(ControlError, "重新检测"):
+                app.command("vla_start", require_probe=True)
+            self.assertEqual(app.control.snapshot()["state"], "hold")
+
     def _wait_until(self, predicate, timeout=3.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -173,6 +271,132 @@ class VLARunnerLifecycleTests(unittest.TestCase):
                 return True
             time.sleep(0.02)
         return predicate()
+
+    def test_start_clamps_positive_j2_target_and_keeps_measured_observation(self):
+        measured = [0.0, 0.0128, -0.02, 0.0, 0.0, 0.0, 0.55]
+        positive_j2_action = [0.0, 0.1, -0.02, 0.0, 0.0, 0.0, 0.55]
+        observations = []
+
+        def predict(config, state, front, wrist, reset=False):
+            observations.append(list(state))
+            return {"actions": [positive_j2_action], "inference_s": 0.0}
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = ConsoleApp(directory, run_background=False)
+            try:
+                app.command("connect", mode="mock")
+                app.command("enable")
+                app.control.joints = list(measured)
+                app.vla.client = SimpleNamespace(predict=predict)
+                with patch.object(app.control, "policy_start", wraps=app.control.policy_start) as start:
+                    with patch.object(app.control, "policy_target", wraps=app.control.policy_target) as target:
+                        app.command("vla_start", config={"max_steps": 1})
+                        self.assertTrue(self._wait_until(lambda: app.vla.status()["phase"] == "completed"))
+                        start.assert_called_once_with()
+                        self.assertEqual(target.call_args.args[0][1], 0.0)
+                self.assertEqual(observations, [measured])
+            finally:
+                app.close()
+
+    def test_policy_requires_explicit_enable_and_supported_disarm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = ConsoleApp(directory, run_background=False)
+            try:
+                self.assertFalse(app.command("connect", mode="mock")["powered"])
+                app.vla.client = SimpleNamespace(health=lambda *args, **kwargs: {"model": "test"})
+                self.assertFalse(app.command("vla_probe")["powered"])
+                self.assertFalse(app.command("vla_configure", model_name="test")["powered"])
+                with self.assertRaisesRegex(ControlError, "使能"):
+                    app.command("vla_start")
+
+                measured = [0.2, -0.7, -1.0, 0.0, 0.2, 0.0, 0.55]
+                app.control.joints = list(measured)
+                enabled = app.command("enable")
+                self.assertTrue(enabled["powered"])
+                self.assertEqual(enabled["state"], "hold")
+                self.assertEqual(enabled["action"], measured)
+                self.assertTrue(app.command("hold")["powered"])
+                with self.assertRaisesRegex(ControlError, "失能"):
+                    app.command("disconnect")
+                with self.assertRaisesRegex(ControlError, "支撑"):
+                    app.command("disarm")
+                self.assertFalse(app.command("disarm", supported=True)["powered"])
+                self.assertFalse(app.command("disconnect")["connected"])
+            finally:
+                app.close()
+
+    def test_stop_during_initial_inference_does_not_send_motion(self):
+        started, release = threading.Event(), threading.Event()
+
+        def predict(config, state, front, wrist, reset=False):
+            started.set()
+            if not release.wait(2):
+                raise RuntimeError("test inference did not receive a result")
+            return {"actions": [list(state)], "inference_s": 0.0}
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = ConsoleApp(directory, run_background=False)
+            try:
+                app.command("connect", mode="mock")
+                app.command("enable")
+                app.vla.client = SimpleNamespace(predict=predict)
+                with patch.object(app.control, "policy_start", wraps=app.control.policy_start) as start:
+                    pending = app.command("vla_start")
+                    self.assertEqual(pending["vla"]["phase"], "connecting")
+                    self.assertTrue(started.wait(1))
+                    thread = app.vla._thread
+                    stopped = app.command("vla_stop")
+                    self.assertEqual(stopped["vla"]["phase"], "holding")
+                    self.assertTrue(stopped["powered"])
+                    release.set()
+                    thread.join(1)
+                    self.assertFalse(thread.is_alive())
+                    start.assert_not_called()
+            finally:
+                release.set()
+                app.close()
+
+    def test_start_rejects_measured_j2_outside_one_step_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = ConsoleApp(directory, run_background=False)
+            try:
+                app.command("connect", mode="mock")
+                app.command("enable")
+                app.control.joints[1] = 0.08
+                self.assertIn("起始位置", app.status()["vla_pose_error"])
+                with patch.object(app.control, "policy_start", wraps=app.control.policy_start) as start:
+                    with self.assertRaisesRegex(ControlError, "起始位置"):
+                        app.command("vla_start", config={"max_step_delta": 0.05})
+                    start.assert_not_called()
+                self.assertFalse(app.vla.status()["running"])
+            finally:
+                app.close()
+
+    def test_new_rollout_does_not_consume_previous_rollouts_prefetch(self):
+        def predict(config, state, front, wrist, reset=False):
+            target = list(state)
+            if not reset:
+                target[1] -= 0.5
+            return {"actions": [target] * 5, "inference_s": 0.0}
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = ConsoleApp(directory, run_background=False)
+            try:
+                app.command("connect", mode="mock")
+                app.command("enable")
+                app.vla.client = SimpleNamespace(predict=predict)
+                app.command("vla_start", config={
+                    "control_hz": 40, "replan_interval": 2, "prefetch_lead": 1, "max_steps": 2,
+                })
+                self.assertTrue(self._wait_until(lambda: app.vla.status()["phase"] == "completed"))
+                self.assertTrue(self._wait_until(lambda: not app.vla._prefetch_in_flight()))
+                app.command("vla_start", config={"max_steps": 1})
+                self.assertTrue(self._wait_until(lambda: not app.vla.status()["running"]))
+                status = app.vla.status()
+                self.assertEqual(status["phase"], "completed", status["error"])
+                self.assertEqual(status["chunks_fetched"], 1)
+            finally:
+                app.close()
 
     def test_receding_horizon_rollout_completes_into_hold(self):
         class SteppingBackend(MockPolicyBackend):
@@ -192,19 +416,20 @@ class VLARunnerLifecycleTests(unittest.TestCase):
         app = ConsoleApp(temp.name, run_background=False)
         try:
             app.command("connect", mode="mock")
+            app.command("enable")
             cfg = {
                 "server_url": f"http://127.0.0.1:{server.server_port}",
                 "control_hz": 40.0,
                 "replan_interval": 4,
                 "prefetch_lead": 2,
                 "max_step_delta": 0.05,
-                "max_gripper_step": 0.25,
                 "max_steps": 10,
                 "task": "Pick up the white block and place it on C3.",
             }
             state = app.command("vla_start", config=cfg)
             self.assertTrue(state["vla"]["running"])
-            self.assertEqual(state["state"], "policy")
+            self.assertEqual(state["vla"]["phase"], "connecting")
+            self.assertTrue(self._wait_until(lambda: app.control.snapshot()["state"] == "policy"))
 
             done = self._wait_until(lambda: not app.vla.status()["running"], timeout=4.0)
             self.assertTrue(done)
@@ -237,6 +462,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
         app = ConsoleApp(temp.name, run_background=False)
         try:
             app.command("connect", mode="mock")
+            app.command("enable")
             app.command("vla_start", config={
                 "server_url": f"http://127.0.0.1:{server.server_port}",
                 "control_hz": 40.0,
@@ -257,7 +483,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_smooth_homing_before_policy_and_mode_exclusivity(self):
+    def test_current_pose_ignores_saved_homing_and_preserves_mode_exclusivity(self):
         server = make_policy_http_server(MockPolicyBackend(chunk_size=10), host="127.0.0.1", port=0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         temp = tempfile.TemporaryDirectory()
@@ -289,8 +515,9 @@ class VLARunnerLifecycleTests(unittest.TestCase):
 
             done = self._wait_until(lambda: not app.vla.status()["running"], timeout=4.0)
             self.assertTrue(done)
-            self.assertAlmostEqual(app.control.snapshot()["joints"][0], 0.0, places=3)
+            self.assertAlmostEqual(app.control.snapshot()["joints"][0], 0.2, places=3)
             self.assertEqual(app.control.snapshot()["state"], "hold")
+            self.assertTrue(app.control.snapshot()["powered"])
         finally:
             app.close()
             temp.cleanup()
@@ -326,6 +553,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
             self.assertEqual(saved["status"]["vla_config"]["task"], "Pick up the white block and place it on A2.")
 
             app.command("connect", mode="mock")
+            post("enable")
             post("vla_start")
             with urllib.request.urlopen(base + "/api/vla/status", timeout=5) as resp:
                 vla_api = json.load(resp)
@@ -359,6 +587,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
         app = ConsoleApp(temp.name, run_background=False)
         try:
             app.command("connect", mode="mock")
+            app.command("enable")
             orig_frame_with_age = app.cameras.frame_with_age
             drop_window = [False]
 
@@ -379,7 +608,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
                 "max_steps": 14,
             }
             app.command("vla_start", config=cfg)
-            time.sleep(0.08)
+            self.assertTrue(self._wait_until(lambda: app.vla.status()["phase"] == "running"))
             # Trigger transient wrist camera drop (~0.25s < 1.2s), then recover.
             drop_window[0] = True
             time.sleep(0.25)
@@ -400,7 +629,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
                 "camera_lost_hold_s": 0.5,
                 "max_steps": 200,
             })
-            time.sleep(0.05)
+            self.assertTrue(self._wait_until(lambda: app.vla.status()["phase"] == "running"))
             drop_window[0] = True
             stopped = self._wait_until(lambda: not app.vla.status()["running"], timeout=3.0)
             self.assertTrue(stopped)
@@ -430,6 +659,7 @@ class VLARunnerLifecycleTests(unittest.TestCase):
 
             # 3. Missing wrist camera blocks vla_start cleanly without enabling policy.
             app.command("connect", mode="mock")
+            app.command("enable")
             orig_status = app.cameras.status
             app.cameras.status = lambda: {
                 "front": {"connected": True, "simulated": True, "error": None, "capture_fps": 30.0},
@@ -466,6 +696,10 @@ class MotorDriverPolicyModeTests(unittest.TestCase):
         robot = FakeRobot(now)
         worker = SDKWorker(sdk_configuration(), robot, lambda q: [1.0] * 6, clock=lambda: now)
         self.assertTrue(worker.command({"id": 1, "action": "connect"})["ok"])
+        self.assertFalse(worker.command({"id": 2, "action": "policy_start"})["ok"])
+        self.assertFalse(worker.snapshot()["powered"])
+        self.assertTrue(worker.command({"id": 2, "action": "enable"})["ok"])
+        self.assertEqual(worker.snapshot()["state"], "hold")
         self.assertTrue(worker.command({"id": 2, "action": "policy_start"})["ok"])
         self.assertEqual(worker.snapshot()["state"], "policy")
 
@@ -540,7 +774,7 @@ class MotorDriverPolicyModeTests(unittest.TestCase):
                         device.send_can(0, motor, payload)
                 out = {}
                 for m in self.motors:
-                    pos = -1.0 if m == 7 else 0.0
+                    pos = math.tau - 0.136 if m == 7 else 0.0
                     pmax, vmax = dev.regs[m][21], dev.regs[m][22]
                     pcode = int(round((pos + pmax) * 65535 / (2 * pmax)))
                     vcode = int(round(vmax * 4095 / (2 * vmax)))
@@ -572,24 +806,50 @@ class MotorDriverPolicyModeTests(unittest.TestCase):
                     yield item
 
         limits = [(-2.53, 2.53), (-2.96, 0.0), (-3.49, 0.0), (-1.39, 1.57), (-1.57, 1.57), (-2.27, 2.27)]
-        stdin = FakeStdin([json.dumps({"id": 1, "action": "policy_start"})])
+        stdin = FakeStdin([json.dumps({"id": 0, "action": "policy_start"})])
         stage = ["start"]
+        sent_before_hold = []
 
         def on_emit(**msg):
             if "snapshot" in msg:
                 snapshots.append(msg["snapshot"])
-            if msg.get("id") is not None and msg.get("ok") is False:
-                raise AssertionError(f"Command failed: {msg}")
-            if msg.get("id") == 1 and msg.get("ok") and stage[0] == "start":
+            if msg.get("id") == 0:
+                self.assertFalse(msg["ok"])
+                self.assertEqual(dev.armed, set())
+                stdin.q.put(json.dumps({"id": 1, "action": "enable"}))
+            elif msg.get("id") == 1 and msg.get("ok") and stage[0] == "start":
+                self.assertEqual(msg["snapshot"]["state"], "hold")
+                self.assertTrue(msg["snapshot"]["powered"])
+                stage[0] = "bad_kp"
+                stdin.q.put(json.dumps({"id": 11, "action": "policy_start", "kp_scale": 20.1, "kd_scale": 1.0}))
+            elif msg.get("id") == 11 and stage[0] == "bad_kp":
+                self.assertFalse(msg["ok"])
+                stage[0] = "bad_kd"
+                stdin.q.put(json.dumps({"id": 12, "action": "policy_start", "kp_scale": 20.0, "kd_scale": 2.1}))
+            elif msg.get("id") == 12 and stage[0] == "bad_kd":
+                self.assertFalse(msg["ok"])
                 stage[0] = "target"
-                stdin.q.put(json.dumps({"id": 2, "action": "policy_target", "target": [0.2, -0.1, -0.1, 0.0, 0.0, 0.0, 0.0]}))
+                stdin.q.put(json.dumps({"id": 2, "action": "policy_start", "kp_scale": 20.0, "kd_scale": 2.0}))
+            elif msg.get("id") is not None and msg.get("ok") is False:
+                raise AssertionError(f"Command failed: {msg}")
             elif msg.get("id") == 2 and msg.get("ok") and stage[0] == "target":
                 stage[0] = "hold"
-                stdin.q.put(json.dumps({"id": 3, "action": "policy_hold"}))
+                stdin.q.put(json.dumps({"id": 3, "action": "policy_target", "target": [0.2, -0.1, -0.1, 0.0, 0.0, 0.0, 0.0]}))
             elif msg.get("id") == 3 and msg.get("ok") and stage[0] == "hold":
-                stage[0] = "disconnect"
-                stdin.q.put(json.dumps({"id": 4, "action": "hold"}))
-                stdin.q.put(json.dumps({"id": 5, "action": "disconnect"}))
+                stage[0] = "stop"
+                stdin.q.put(json.dumps({"id": 4, "action": "policy_hold"}))
+            elif msg.get("id") == 4 and msg.get("ok"):
+                self.assertTrue(msg["snapshot"]["powered"])
+                self.assertEqual(msg["snapshot"]["action"][:6], msg["snapshot"]["joints"][:6])
+                self.assertEqual(msg["snapshot"]["gripper_target"], 0.0)
+                sent_before_hold.extend(dev.sent_mit)
+                stdin.q.put(json.dumps({"id": 5, "action": "hold"}))
+            elif msg.get("id") == 5 and msg.get("ok"):
+                self.assertTrue(msg["snapshot"]["powered"])
+                stdin.q.put(json.dumps({"id": 6, "action": "disarm", "supported": True}))
+            elif msg.get("id") == 6 and msg.get("ok"):
+                self.assertFalse(msg["snapshot"]["powered"])
+                stdin.q.put(json.dumps({"id": 7, "action": "disconnect"}))
 
         with patch.object(nt, "FeedbackCycle", FakeCycle), \
              patch.object(nt, "query", fake_query), \
@@ -604,10 +864,11 @@ class MotorDriverPolicyModeTests(unittest.TestCase):
 
         self.assertTrue(any(s.get("state") == "policy" and s.get("powered") for s in snapshots))
         self.assertTrue(any(s.get("state") == "hold" and s.get("powered") for s in snapshots))
+        self.assertAlmostEqual(snapshots[0]["joints"][6], 0.136 / abs(nt.OPEN), delta=.0001)
         # Verify J7 gripper torque stays strictly <= 2.0 N*m and J1 slew step <= policy_speed_limit * 0.02 = 0.03 rad.
         j7_torques = [abs(tau) for cid, _pos, _kp, tau in dev.sent_mit if cid == 7]
         self.assertTrue(j7_torques and max(j7_torques) <= 2.0)
-        j1_positions = [pos for cid, pos, _kp, _tau in dev.sent_mit if cid == 1]
+        j1_positions = [pos for cid, pos, _kp, _tau in sent_before_hold if cid == 1]
         self.assertTrue(j1_positions)
         for a, b in zip(j1_positions, j1_positions[1:]):
             self.assertLessEqual(abs(b - a), 0.035)

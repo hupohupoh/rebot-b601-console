@@ -232,6 +232,7 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(self.command('disconnect')['ok'])
         self.assertFalse(self.command('disarm', supported=False)['ok'])
         self.assertEqual(self.robot.disconnects, 0)
+        self.assertTrue(self.command('hold')['ok'])
         self.assertTrue(self.command('disarm', supported=True)['ok'])
         self.assertEqual(sum(m.disabled for m in self.robot._motor_map.values()), 7)
         self.assertTrue(self.command('disconnect')['ok'])

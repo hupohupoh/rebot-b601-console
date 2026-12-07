@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="rebot-token" content="__REBOT_TOKEN__">
+  <title>推理工作台 · B601-DM</title>
+  <link rel="icon" href="/workbench-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/boardui/controls.css">
+  <link rel="stylesheet" href="/workbench.css">
+  <link rel="stylesheet" href="/home.css">
+  <link rel="stylesheet" href="/replay.css">
+  <link rel="stylesheet" href="/settings.css">
+  <script defer src="/workspace-home.js"></script>
+  <script defer src="/replay.js"></script>
+  <script defer src="/workspace-settings.js"></script>
+  <script defer src="/workbench.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#content">跳至页面内容</a>
+  <header class="mast">
+    <div class="mast-inner">
+      <a class="product" href="#workspace" aria-label="B601-DM 主页"><img src="/workbench-mark.svg" width="34" height="34" alt=""><span>B601<span class="product-suffix">-DM</span></span></a>
+      <nav class="wb-nav" aria-label="主导航">
+        <a href="#workspace">主页</a><a href="#replay">回放</a><a href="#settings">设置</a>
+      </nav>
+      <span class="link-state" id="link-state"><i class="wb-dot" aria-hidden="true"></i><span>连接控制台中</span></span>
+    </div>
+  </header>
+  <main id="content" tabindex="-1">
+    <div class="page-head">
+      <h1 id="page-title">推理工作台</h1>
+      <button type="button" id="global-stop" class="btn danger" hidden>停止推理并保持</button>
+    </div>
+    <div id="connection-error" role="alert" hidden>控制台连接中断，设备状态未知。正在重新连接…</div>
+    <div id="page"></div>
+  </main>
+  <div class="wb-toast" role="status" id="notice" hidden></div>
+</body>
+</html>

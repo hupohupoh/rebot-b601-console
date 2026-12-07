@@ -20,6 +20,7 @@ FEEDBACK_MARGIN = 3.0
 GRIPPER_FEEDBACK_CAP = 2.5
 TEACH_SPEED_LIMIT_RAD_S = 4.0
 POLICY_SPEED_LIMIT_RAD_S = 1.5
+POLICY_VELOCITY_FILTER_TAU_S = 0.04
 POLICY_TARGET_TIMEOUT_S = 1.0
 GRIPPER_SPEED_LIMIT_RAD_S = 20.0
 ENTRY_SPEED_LIMIT_RAD_S = 0.8
@@ -58,9 +59,9 @@ def gripper_feedforward_torque(
     if not active:
         return 0.0
     mag = min(torque, bound)
-    if grip < close_limit:
+    if grip == 0.0 or grip < close_limit:
         return mag if raw_opening > close_limit else 0.0
-    if grip > open_limit:
+    if grip == 1.0 or grip > open_limit:
         return -mag if raw_opening < open_limit else 0.0
     if raw_opening > grip + 0.02 and raw_opening > close_limit:
         return mag
@@ -75,6 +76,19 @@ def emit(**message):
 
 def clamp(value, low, high):
     return max(low, min(high, value))
+
+
+def filtered_policy_velocity(previous_reference, reference, previous_velocity, dt, tau, speed_limit, limits):
+    """Estimate and filter velocity from consecutive native position references."""
+    if dt <= 0.0:
+        return 0.0, 0.0
+    raw_velocity = (reference - previous_reference) / dt
+    weight = -math.expm1(-dt / tau)
+    velocity = previous_velocity + weight * (raw_velocity - previous_velocity)
+    low, high = limits
+    if (reference <= low and velocity < 0.0) or (reference >= high and velocity > 0.0):
+        return raw_velocity, 0.0
+    return raw_velocity, clamp(velocity, -speed_limit, speed_limit)
 
 
 def mit_command_frame(q_des, v_des, kp, kd, tau, ranges):
@@ -100,6 +114,8 @@ def load_tuning(path=None):
         "teach_kd": list(TEACH_KD),
         "speed_limit": TEACH_SPEED_LIMIT_RAD_S,
         "policy_speed_limit": POLICY_SPEED_LIMIT_RAD_S,
+        "policy_velocity_enabled": False,
+        "policy_velocity_filter_tau_s": POLICY_VELOCITY_FILTER_TAU_S,
         "gripper_speed_limit": GRIPPER_SPEED_LIMIT_RAD_S,
         "limit_margin": LIMIT_MARGIN_RAD,
         "gripper_close_limit": GRIPPER_CLOSE_LIMIT,
@@ -118,6 +134,15 @@ def load_tuning(path=None):
             tuning["speed_limit"] = max(0.5, float(data["speed_limit"]))
         if "policy_speed_limit" in data:
             tuning["policy_speed_limit"] = max(0.1, min(tuning["speed_limit"], float(data["policy_speed_limit"])))
+        if "policy_velocity_enabled" in data:
+            if type(data["policy_velocity_enabled"]) is not bool:
+                raise ValueError("policy_velocity_enabled 必须为布尔值")
+            tuning["policy_velocity_enabled"] = data["policy_velocity_enabled"]
+        if "policy_velocity_filter_tau_s" in data:
+            tau = data["policy_velocity_filter_tau_s"]
+            if type(tau) not in (float, int) or not math.isfinite(tau) or tau <= 0:
+                raise ValueError("policy_velocity_filter_tau_s 必须为有限正数")
+            tuning["policy_velocity_filter_tau_s"] = float(tau)
         if "gripper_speed_limit" in data:
             tuning["gripper_speed_limit"] = max(0.5, float(data["gripper_speed_limit"]))
         if "limit_margin" in data:
@@ -200,6 +225,8 @@ def run(dev, replies, model, limits, tuning=None):
     teach_kd = tuning["teach_kd"]
     speed_limit = tuning["speed_limit"]
     policy_speed_limit = tuning.get("policy_speed_limit", POLICY_SPEED_LIMIT_RAD_S)
+    velocity_enabled = tuning.get("policy_velocity_enabled", False)
+    velocity_tau = tuning.get("policy_velocity_filter_tau_s", POLICY_VELOCITY_FILTER_TAU_S)
     gripper_speed_limit = tuning.get("gripper_speed_limit", GRIPPER_SPEED_LIMIT_RAD_S)
     margin = tuning["limit_margin"]
     close_limit = float(tuning.get("gripper_close_limit", GRIPPER_CLOSE_LIMIT))
@@ -271,10 +298,25 @@ def run(dev, replies, model, limits, tuning=None):
     start_q = None
     command_target = None
     policy_target = None
+    policy_kp_scale = policy_kd_scale = 1.0
+    policy_velocity_enabled = velocity_enabled
+    policy_torque_cap = max(CAPS[:6])
+    active_policy_speed_limit = policy_speed_limit
+    reference_timestamp = None
+    previous_target_velocity = [0.0] * 6
     previous = None
+    gripper_turn_offset = None
     q = v = actual = gravity = None
     pose_error = None
     root_error = None
+    enable_request = None
+
+    def enter_hold():
+        nonlocal run_mode, command_target, policy_target
+        run_mode = "policy_hold"
+        command_target = list(q[:6])
+        policy_target = list(command_target)
+        # Preserve the last torque-limited grasp while the arm holds position.
 
     def arm_all_motors():
         nonlocal q, v, actual, gravity, started, heartbeat, slot, grip, grip_active, start_q, previous, command_target, policy_target
@@ -299,12 +341,16 @@ def run(dev, replies, model, limits, tuning=None):
         if fresh is None:
             raise RuntimeError("使能前连续 3 次读取未收齐七轴反馈")
         fresh_q, fresh_v, fresh_actual = _decode_frames(fresh, mapping, check_temp=True)
+        fresh_q[-1] -= gripper_turn_offset
         for m_idx in range(len(MOTORS)):
             if abs(fresh_q[m_idx] - q[m_idx]) > 0.08:
                 raise RuntimeError(f"J{m_idx + 1} 使能前位置变化过大 ({fresh_q[m_idx] - q[m_idx]:+.3f} rad)")
             if abs(fresh_v[m_idx]) > ENTRY_SPEED_LIMIT_RAD_S:
                 raise RuntimeError(f"J{m_idx + 1} 使能前速度过高 ({fresh_v[m_idx]:+.2f} rad/s)")
         fresh_g = [float(g) * s for g, s in zip(model.gravity(fresh_q[:6]), tau_scale)]
+        fresh_error = diagnose_pose_and_gravity(fresh_q, limits, fresh_g, CAPS, margin)
+        if fresh_error:
+            raise RuntimeError(fresh_error)
         for m in MOTORS:
             armed.append(m)
             dev.send_can(0, m, b"\xff" * 7 + b"\xfc")
@@ -325,29 +371,52 @@ def run(dev, replies, model, limits, tuning=None):
             wait_slot(slot)
             if armed and time.monotonic() - heartbeat > 3:
                 raise RuntimeError("浏览器心跳超时 (>3.0 s)，已退出使能并失能")
+            cycle_command = None
+            raw_velocity = [0.0] * 6
+            target_velocity = [0.0] * 6
             if armed:
                 # Build MIT commands from the latest verified state; each MIT frame triggers
                 # its motor's Master ID reply, halving bus traffic vs separate 0x7ff polling.
                 cmd_map = {}
                 if run_mode in ("policy", "policy_hold"):
                     if run_mode == "policy" and time.monotonic() - last_policy_target_at > POLICY_TARGET_TIMEOUT_S:
-                        run_mode = "policy_hold"
-                        policy_target = list(command_target)
+                        enter_hold()
                     if run_mode == "policy" and policy_target is not None:
-                        max_step = policy_speed_limit * PERIOD
                         next_cmd = []
                         for idx in range(6):
                             lo, hi = limits[idx]
+                            max_step = min(active_policy_speed_limit, mapping[idx][1]) * PERIOD
                             clamped_goal = clamp(policy_target[idx], lo, hi)
                             next_cmd.append(command_target[idx] + clamp(clamped_goal - command_target[idx], -max_step, max_step))
+                        now = time.monotonic()
+                        dt = PERIOD if reference_timestamp is None else now - reference_timestamp
+                        for idx, (current_ref, next_ref) in enumerate(zip(command_target, next_cmd)):
+                            raw_velocity[idx], filtered = filtered_policy_velocity(
+                                current_ref, next_ref, previous_target_velocity[idx], dt, velocity_tau,
+                                min(active_policy_speed_limit, mapping[idx][1]), limits[idx],
+                            )
+                            if policy_velocity_enabled:
+                                target_velocity[idx] = filtered
+                        reference_timestamp = now
+                        previous_target_velocity = target_velocity
                         command_target = next_cmd
+                    cycle_command = {"reference": list(command_target), "goal": list(policy_target),
+                                     "gravity_feedforward": [], "gain_scale": [],
+                                     "velocity_raw": raw_velocity, "target_velocity": target_velocity,
+                                     "kp": [], "kd": []}
                     for idx in range(6):
-                        tau_ff = clamp(gravity[idx], -CAPS[idx], CAPS[idx])
-                        demand = HOLD_KP[idx] * abs(command_target[idx] - q[idx]) + HOLD_KD[idx] * abs(v[idx])
-                        factor = min(1.0, max(0.0, CAPS[idx] - abs(tau_ff)) / max(demand, 1e-12))
-                        cmd_map[idx + 1] = mit_command_frame(
-                            command_target[idx], 0.0, HOLD_KP[idx] * factor, HOLD_KD[idx] * factor, tau_ff, mapping[idx]
-                        )
+                        cap = min(CAPS[idx], policy_torque_cap) if run_mode == "policy" else CAPS[idx]
+                        tau_ff = clamp(gravity[idx], -cap, cap)
+                        kp = HOLD_KP[idx] * (policy_kp_scale if run_mode == "policy" else 1.0)
+                        kd = HOLD_KD[idx] * (policy_kd_scale if run_mode == "policy" else 1.0)
+                        demand = kp * abs(command_target[idx] - q[idx]) + kd * abs(target_velocity[idx] - v[idx])
+                        factor = min(1.0, max(0.0, cap - abs(tau_ff)) / max(demand, 1e-12))
+                        kp, kd = kp * factor, kd * factor
+                        cycle_command["gravity_feedforward"].append(tau_ff)
+                        cycle_command["gain_scale"].append(factor)
+                        cycle_command["kp"].append(kp)
+                        cycle_command["kd"].append(kd)
+                        cmd_map[idx + 1] = mit_command_frame(command_target[idx], target_velocity[idx], kp, kd, tau_ff, mapping[idx])
                 else:
                     elapsed = slot - started
                     ratio = min(1.0, max(0.0, elapsed / TRANSITION_SECONDS))
@@ -369,6 +438,10 @@ def run(dev, replies, model, limits, tuning=None):
                     open_limit=open_limit,
                 )
                 cmd_map[7] = torque_frame(grip_tau, mapping[-1][2])
+                if cycle_command is not None:
+                    cycle_command.update(command_timestamp=time.monotonic(),
+                                         frames_hex=[cmd_map[m].hex() for m in MOTORS],
+                                         gripper_torque=grip_tau)
                 frames = cycle.read(
                     dev, replies, slot, 1,
                     max_missed=TEACH_MAX_MISSED, budget=READ_BUDGET, commands=cmd_map,
@@ -379,12 +452,22 @@ def run(dev, replies, model, limits, tuning=None):
                     max_missed=IDLE_MAX_MISSED, budget=READ_BUDGET,
                 )
 
+            if cycle_command is not None:
+                sent = getattr(cycle, "sent_at", {})
+                cycle_command["motor_command_timestamps"] = [sent.get(m) for m in MOTORS]
             if frames is None:
                 now = time.monotonic()
+                if cycle_command is not None:
+                    cycle_command.update(sample_timestamp=now, state=run_mode, feedback_valid=False)
+                    emit(native_cycle=cycle_command)
                 slot = now if slot + PERIOD <= now else slot + PERIOD
                 continue
 
             q, v, actual = _decode_frames(frames, mapping, check_temp=bool(armed))
+            if gripper_turn_offset is None:
+                # The drive can report the closed index one turn higher after a power cycle.
+                gripper_turn_offset = math.tau if abs(q[-1] - math.tau) <= GRIPPER_MARGIN_RAD else 0.0
+            q[-1] -= gripper_turn_offset
             opening = max(0.0, min(1.0, q[-1] / OPEN))
             positions = q[:6] + [opening]
             gravity = [float(g) * s for g, s in zip(model.gravity(q[:6]), tau_scale)]
@@ -435,25 +518,56 @@ def run(dev, replies, model, limits, tuning=None):
             sample = dict(
                 connected=True, powered=bool(armed), state=active_state,
                 native=True, joints=positions, action=active_action,
+                gravity_drag_ready=bool(active_state == "teaching" and ratio >= 1.0),
+                motor_gripper_rad=q[-1],
                 gripper_target=grip if armed else opening, feedback_valid=True, error=None,
                 sample_timestamp=assembled_at, control_hz=50,
                 feedback_timestamp=min(f[0] for f in frames.values()), feedback_timestamp_clock="dm_adapter_ticks",
             )
-            emit(snapshot=sample)
+            if cycle_command is not None:
+                cycle_command.update(sample_timestamp=assembled_at, state=active_state,
+                                     position=list(q), velocity=list(v), torque=list(actual), feedback_valid=True,
+                                     adapter_timestamps=[frames[m][0] for m in MOTORS],
+                                     held_axes=[m for m in MOTORS if frames[m][2] < slot])
+                emit(snapshot=sample, native_cycle=cycle_command)
+            else:
+                emit(snapshot=sample)
+            if enable_request is not None:
+                emit(id=enable_request, ok=True, snapshot=sample)
+                enable_request = None
             now = time.monotonic()
             slot = now if slot + PERIOD <= now else slot + PERIOD
             while not inbox.empty():
                 msg = inbox.get_nowait()
                 action = msg["action"]
-                if action in ("shutdown", "disconnect", "hold"):
+                if action == "disconnect" and armed:
+                    emit(id=msg.get("id"), ok=False, error="请先停止并保持，支撑机械臂后再失能")
+                elif action == "disarm" and (msg.get("supported") is not True or not armed or run_mode != "policy_hold"):
+                    emit(id=msg.get("id"), ok=False, error="请先停止并保持，并确认机械臂已得到支撑")
+                elif action in ("shutdown", "disconnect", "disarm"):
                     disarm()
                     run_mode = "idle"
                     command_target = policy_target = None
-                    sample.update(powered=False, state="idle" if action == "hold" else "disconnected", connected=action == "hold")
+                    sample.update(powered=False, state="idle" if action == "disarm" else "disconnected", connected=action == "disarm",
+                                  action=list(positions), gripper_target=opening)
                     emit(id=msg.get("id"), ok=True, snapshot=sample)
-                    if action != "hold":
+                    if action != "disarm":
                         return
                     slot = time.monotonic()
+                elif action == "enable" and not armed:
+                    try:
+                        arm_all_motors()
+                        run_mode = "policy_hold"
+                        enable_request = msg["id"]
+                    except Exception as exc:
+                        if armed or saved:
+                            raise
+                        emit(id=msg.get("id"), ok=False, error=f"无法使能并保持：{exc}")
+                elif action in ("hold", "policy_hold"):
+                    if armed:
+                        enter_hold()
+                        sample.update(state="hold", action=list(command_target) + [grip], gripper_target=grip)
+                    emit(id=msg.get("id"), ok=True, snapshot=sample)
                 elif action == "teach" and (not armed or run_mode in ("policy", "policy_hold")):
                     was_armed = bool(armed)
                     try:
@@ -465,29 +579,51 @@ def run(dev, replies, model, limits, tuning=None):
                         run_mode = "teaching"
                         emit(id=msg["id"], ok=True)
                     except Exception as exc:
-                        if not was_armed and armed:
+                        if not was_armed and (armed or saved):
                             raise
                         emit(id=msg["id"], ok=False, error=f"无法进入手拖示教：{exc}")
-                elif action == "policy_start" and (not armed or run_mode == "policy_hold"):
-                    was_armed = bool(armed)
+                elif action == "policy_start":
+                    if not armed or run_mode != "policy_hold":
+                        emit(id=msg.get("id"), ok=False, error="请先使能机械臂并进入保持")
+                        continue
                     try:
-                        if not armed:
-                            arm_all_motors()
-                        else:
-                            command_target = list(command_target or q[:6])
-                            policy_target = list(command_target)
                         req_target = msg.get("target")
-                        if req_target is not None:
-                            vals = _parse_policy_target(req_target, limits)
+                        vals = _parse_policy_target(req_target, limits) if req_target is not None else None
+                        scale = msg.get("gain_scale", 1.0)
+                        if type(scale) not in (int, float) or scale not in (1.0, 1.3):
+                            raise ValueError("无效的策略增益倍率")
+                        kp_scale = msg.get("kp_scale", scale)
+                        kd_scale = msg.get("kd_scale", scale)
+                        use_velocity = msg.get("velocity_enabled", velocity_enabled)
+                        torque_cap = msg.get("torque_cap_nm", max(CAPS[:6]))
+                        if type(kp_scale) not in (int, float) or not 0.5 <= kp_scale <= 20.0:
+                            raise ValueError("KP 倍率须在 0.5 至 20.0 之间")
+                        if type(kd_scale) not in (int, float) or not 0.5 <= kd_scale <= 2.0:
+                            raise ValueError("KD 倍率须在 0.5 至 2.0 之间")
+                        if type(use_velocity) is not bool:
+                            raise ValueError("目标速度开关必须为布尔值")
+                        if type(torque_cap) not in (int, float) or not 1.0 <= torque_cap <= max(CAPS[:6]):
+                            raise ValueError("六轴力矩上限超出允许范围")
+                        requested_speed_limit = msg.get("speed_limit_rad_s")
+                        if "speed_limit_rad_s" in msg and (type(requested_speed_limit) not in (int, float)
+                                                           or not 0.1 <= requested_speed_limit <= POLICY_SPEED_LIMIT_RAD_S):
+                            raise ValueError("六轴角速度上限超出允许范围")
+                        active_policy_speed_limit = (policy_speed_limit if requested_speed_limit is None
+                                                     else min(requested_speed_limit, policy_speed_limit))
+                        policy_kp_scale, policy_kd_scale = kp_scale, kd_scale
+                        policy_velocity_enabled, policy_torque_cap = use_velocity, torque_cap
+                        enter_hold()
+                        if vals is not None:
                             policy_target = vals[:6]
                             grip, grip_active = vals[6], True
                         last_policy_target_at = time.monotonic()
+                        reference_timestamp = None
+                        previous_target_velocity = [0.0] * 6
                         run_mode = "policy"
-                        emit(id=msg["id"], ok=True)
+                        sample.update(state="policy", action=list(command_target) + [grip], gripper_target=grip)
+                        emit(id=msg["id"], ok=True, snapshot=sample)
                     except Exception as exc:
-                        if not was_armed and armed:
-                            raise
-                        emit(id=msg["id"], ok=False, error=f"无法启动自主策略：{exc}" if not was_armed else str(exc))
+                        emit(id=msg["id"], ok=False, error=str(exc))
                 elif action == "policy_target" and armed and run_mode == "policy":
                     try:
                         vals = _parse_policy_target(msg.get("target"), limits)
@@ -497,10 +633,6 @@ def run(dev, replies, model, limits, tuning=None):
                         emit(id=msg["id"], ok=True)
                     except Exception as exc:
                         emit(id=msg["id"], ok=False, error=str(exc))
-                elif action == "policy_hold" and armed and run_mode in ("policy", "policy_hold"):
-                    policy_target = list(command_target or q[:6])
-                    run_mode = "policy_hold"
-                    emit(id=msg["id"], ok=True)
                 elif action in ("connect", "heartbeat"):
                     heartbeat = time.monotonic()
                     emit(id=msg["id"], ok=True, snapshot=sample)
