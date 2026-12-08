@@ -12,20 +12,45 @@ import base64
 import io
 import json
 import os
+import threading
 import time
 import traceback
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 
 
 def _decode_image_b64(encoded):
+    raw = base64.b64decode(encoded)
+    try:
+        import cv2
+
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is not None:
+            return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+    except ImportError:
+        pass
     from PIL import Image
 
-    raw = base64.b64decode(encoded)
     with Image.open(io.BytesIO(raw)) as img:
         return np.ascontiguousarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def _optional_rtc_fields(prev_raw, delay_raw, horizon_raw):
+    prev_left = None
+    if prev_raw is not None and len(prev_raw) > 0:
+        arr = np.asarray(prev_raw, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] == 7 and np.isfinite(arr).all():
+            prev_left = arr
+    delay = int(delay_raw) if delay_raw is not None else None
+    horizon = int(horizon_raw) if horizon_raw is not None else None
+    return {
+        "prev_chunk_left_over": prev_left,
+        "inference_delay": delay,
+        "execution_horizon": horizon,
+    }
 
 
 def _extract_observation(content_type, body):
@@ -39,7 +64,19 @@ def _extract_observation(content_type, body):
         images = {}
         for cam, b64_payload in (data.get("images") or {}).items():
             images[cam] = _decode_image_b64(b64_payload)
-        return {"model": model, "seed": seed, "reset": reset, "task": task, "state": state, "images": images}
+        return {
+            "model": model,
+            "seed": seed,
+            "reset": reset,
+            "task": task,
+            "state": state,
+            "images": images,
+            **_optional_rtc_fields(
+                data.get("prev_chunk_left_over"),
+                data.get("inference_delay"),
+                data.get("execution_horizon"),
+            ),
+        }
 
     with np.load(io.BytesIO(body), allow_pickle=False) as z:
         images = {}
@@ -49,6 +86,9 @@ def _extract_observation(content_type, body):
                 if arr.ndim != 3 or arr.shape[2] != 3 or arr.dtype != np.uint8:
                     raise ValueError(f"Invalid RGB observation for {cam}: {arr.shape} {arr.dtype}")
                 images[cam] = arr
+        prev_raw = z["prev_chunk_left_over"].copy() if "prev_chunk_left_over" in z else None
+        delay_raw = int(z["inference_delay"]) if "inference_delay" in z else None
+        horizon_raw = int(z["execution_horizon"]) if "execution_horizon" in z else None
         return {
             "model": str(z["model"].item()),
             "seed": int(z["seed"]),
@@ -56,6 +96,7 @@ def _extract_observation(content_type, body):
             "task": str(z["task"].item()),
             "state": np.asarray(z["state"].copy(), dtype=np.float32),
             "images": images,
+            **_optional_rtc_fields(prev_raw, delay_raw, horizon_raw),
         }
 
 
@@ -89,6 +130,9 @@ class LeRobotPolicyBackend:
         base_model=None,
         tokenizer=None,
         vlm_model=None,
+        rtc_enabled=False,
+        rtc_execution_horizon=10,
+        rtc_max_guidance_weight=10.0,
     ):
         os.environ.update(
             HF_HUB_OFFLINE="1",
@@ -149,6 +193,15 @@ class LeRobotPolicyBackend:
             cfg = PI05Config.from_pretrained(str(self.checkpoint), local_files_only=True)
             cfg.device = device
             cfg.compile_model = False
+            if rtc_enabled:
+                from lerobot.policies.rtc.configuration_rtc import RTCConfig
+
+                cfg.rtc_config = RTCConfig(
+                    enabled=True,
+                    mode="guided",
+                    execution_horizon=int(rtc_execution_horizon),
+                    max_guidance_weight=float(rtc_max_guidance_weight),
+                )
             if tokenizer:
                 cfg.text_tokenizer_name = str(Path(tokenizer).resolve())
             if policy_type == "pi05_lora":
@@ -173,13 +226,21 @@ class LeRobotPolicyBackend:
             raise ValueError(f"Unsupported policy_type: {policy_type}")
 
         self.cfg = cfg
+        self._rtc_enabled = bool(rtc_enabled and policy_type in ("pi05", "pi05_lora"))
         self.pre, self.post = make_pre_post_processors(
             cfg,
             pretrained_path=str(self.checkpoint),
             preprocessor_overrides={"device_processor": {"device": device}},
         )
+        self._action_normalizer = None
+        for step in getattr(self.pre, "steps", ()):
+            if "action" in (getattr(step, "features", None) or {}):
+                self._action_normalizer = step
+                break
         self.expected_image_keys = [
-            key for key in (getattr(cfg, "input_features", None) or {}) if key.startswith("observation.images.")
+            key
+            for key in (getattr(cfg, "input_features", None) or {})
+            if key.startswith("observation.images.") and not key.startswith("observation.images.empty_camera_")
         ]
 
     def camera_keys(self):
@@ -209,9 +270,28 @@ class LeRobotPolicyBackend:
                 raise ValueError(f"Missing required camera observation: {cam}")
             batch[full_key] = torch.from_numpy(arr).permute(2, 0, 1).float().div(255.0).unsqueeze(0)
 
-        with torch.inference_mode():
+        # Guided RTC calls torch.autograd.grad inside denoise_step, which fails under inference_mode().
+        grad_ctx = torch.no_grad() if self._rtc_enabled else torch.inference_mode()
+        with grad_ctx:
             normalized = self.pre(batch)
-            chunk = self.policy.predict_action_chunk(normalized)
+            rtc_kwargs = {}
+            prev_left = obs.get("prev_chunk_left_over")
+            if (
+                self._rtc_enabled
+                and not obs["reset"]
+                and prev_left is not None
+                and self._action_normalizer is not None
+            ):
+                left_tensor = torch.from_numpy(np.ascontiguousarray(prev_left, dtype=np.float32))
+                left_norm = self._action_normalizer({"action": left_tensor})["action"]
+                rtc_kwargs["prev_chunk_left_over"] = (
+                    left_norm.to(device=self.device, dtype=torch.float32).unsqueeze(0)
+                )
+                if obs.get("inference_delay") is not None:
+                    rtc_kwargs["inference_delay"] = max(0, int(obs["inference_delay"]))
+                if obs.get("execution_horizon") is not None:
+                    rtc_kwargs["execution_horizon"] = max(1, int(obs["execution_horizon"]))
+            chunk = self.policy.predict_action_chunk(normalized, **rtc_kwargs)
             actions = self.post(chunk).detach().float().cpu().numpy()[0]
         if actions.ndim != 2 or actions.shape[1] != 7 or not np.isfinite(actions).all():
             raise ValueError(f"Invalid model output action shape: {actions.shape}")
@@ -219,7 +299,15 @@ class LeRobotPolicyBackend:
 
 
 def make_policy_http_server(backend, host="127.0.0.1", port=18065, device="cpu"):
+    predict_lock = threading.Lock()
+
+    class ThreadedPolicyServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, fmt, *args):
             pass
 
@@ -241,6 +329,7 @@ def make_policy_http_server(backend, host="127.0.0.1", port=18065, device="cpu")
                     "model": getattr(backend, "model_name", "unknown"),
                     "device": device,
                     "camera_keys": backend.camera_keys(),
+                    "rtc_enabled": bool(getattr(backend, "_rtc_enabled", False)),
                 }
             )
 
@@ -254,7 +343,8 @@ def make_policy_http_server(backend, host="127.0.0.1", port=18065, device="cpu")
                     raise ValueError("Invalid payload length")
                 obs = _extract_observation(self.headers.get("Content-Type"), self.rfile.read(size))
                 started = time.perf_counter()
-                actions = backend.predict(obs)
+                with predict_lock:
+                    actions = backend.predict(obs)
                 elapsed = time.perf_counter() - started
                 self._send_json(
                     {
@@ -262,13 +352,20 @@ def make_policy_http_server(backend, host="127.0.0.1", port=18065, device="cpu")
                         "inference_s": elapsed,
                         "model": obs["model"] or getattr(backend, "model_name", "unknown"),
                         "device": device,
+                        "rtc_used": bool(
+                            getattr(backend, "_rtc_enabled", False)
+                            and not obs["reset"]
+                            and obs.get("prev_chunk_left_over") is not None
+                        ),
                     }
                 )
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             except Exception as exc:
                 traceback.print_exc()
                 self._send_json({"error": str(exc)}, 500)
 
-    return HTTPServer((host, port), Handler)
+    return ThreadedPolicyServer((host, port), Handler)
 
 
 def main(argv=None):
@@ -283,6 +380,10 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=18065)
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--model-name", default=None)
+    parser.add_argument("--rtc", action="store_true")
+    parser.add_argument("--rtc-execution-horizon", type=int, default=10)
+    parser.add_argument("--rtc-max-guidance-weight", type=float, default=10.0)
     args = parser.parse_args(argv)
 
     if args.mode == "mock":
@@ -299,8 +400,13 @@ def main(argv=None):
             base_model=args.base_model,
             tokenizer=args.tokenizer,
             vlm_model=args.vlm_model,
+            rtc_enabled=args.rtc,
+            rtc_execution_horizon=args.rtc_execution_horizon,
+            rtc_max_guidance_weight=args.rtc_max_guidance_weight,
         )
         device = args.device
+    if args.model_name:
+        backend.model_name = args.model_name
 
     server = make_policy_http_server(backend, host=args.host, port=args.port, device=device)
     print(f"B601 VLA policy server ready on http://{args.host}:{server.server_port} (mode={args.mode})", flush=True)

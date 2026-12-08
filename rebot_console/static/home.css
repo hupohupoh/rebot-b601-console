@@ -36,9 +36,11 @@
 .wh-latency-list dt { color:var(--muted); font-size:13px }
 .wh-latency-list dd { margin:0; font:500 13px var(--font-mono-source); font-variant-numeric:tabular-nums; white-space:nowrap }
 /* Every row uses the same tracks, including the state and both edges of the action. */
-.wh-device-row { min-height:39px; display:grid; grid-template-columns:minmax(4em,1fr) minmax(7.75em,1.4fr) 7rem; align-items:center; gap:8px; padding:4px 0; border-top:1px solid var(--line); font-size:13px }
+.wh-device-row { min-height:39px; display:grid; grid-template-columns:minmax(4em,1fr) minmax(7.75em,1.4fr) 7.6rem; align-items:center; gap:8px; padding:4px 0; border-top:1px solid var(--line); font-size:13px }
 .wh-device-row .btn,.wh-equipment .panel-head .btn { padding:3px 8px; height:30px; font-size:12px }
 .wh-device-row .btn { width:100% }
+.wh-gripper-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px }
+.wh-gripper-actions .btn { padding:3px 4px; min-width:0 }
 .wh-indicator { display:flex; align-items:center; gap:7px; color:var(--muted); white-space:nowrap }
 .wh-indicator::before { content:""; width:6px; height:6px; border-radius:50%; background:#a0a7b1; flex:none }
 .wh-indicator[data-tone="good"]::before { background:#259568 }

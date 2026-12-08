@@ -25,7 +25,7 @@ def endpoint(url):
 
 def transport_for(url):
     host, port = endpoint(url)
-    if sys.platform.startswith("linux") and host in ("127.0.0.1", "localhost") and port in (18065, 18067):
+    if sys.platform.startswith("linux") and host in ("127.0.0.1", "localhost") and port in (18065, 18067, 18068, 18069):
         return "ssh"
     return "tcp"
 
@@ -40,7 +40,7 @@ def verify_transport(url, transport, establish=False):
         try:
             with tempfile.TemporaryFile() as diagnostic:
                 result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        stderr=diagnostic, timeout=18 if establish else 3)
+                                        stderr=diagnostic, timeout=22 if establish else 3)
                 if result.returncode:
                     diagnostic.seek(0)
                     detail = diagnostic.read(1024).decode(errors="replace").strip()

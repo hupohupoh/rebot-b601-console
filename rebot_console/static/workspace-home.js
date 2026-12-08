@@ -3,6 +3,8 @@
 window.WorkbenchHome = (() => {
   const roles = [["front", "前视"], ["wrist", "腕部"]];
   const presets = {
+    pi05_v3_001500: { label: "π0.5 动作专家 v3 · 1500步 (推荐)", url: "http://127.0.0.1:18068" },
+    pi05_v3_002500: { label: "π0.5 动作专家 v3 · 2500步", url: "http://127.0.0.1:18069" },
     pi05_005000: { label: "π0.5 LoRA", url: "http://127.0.0.1:18065" },
     smolvla_005000: { label: "SmolVLA", url: "http://127.0.0.1:18067" },
   };
@@ -57,6 +59,8 @@ window.WorkbenchHome = (() => {
                ["drive","驱动","使能"],["teach","摆位模式","进入重力补偿"]].map(([key,label,action]) => `
               <div class="wh-device-row" ${key === "model-service" ? 'id="wh-service-row" hidden' : ""}><span>${label}</span><span class="wh-indicator" id="wh-${key}-state"></span>
                 <button class="btn" type="button" id="wh-${key}">${action}</button></div>`).join("")}
+            <div class="wh-device-row"><span>夹爪</span><span class="wh-indicator" id="wh-gripper-state"></span>
+              <div class="wh-gripper-actions"><button class="btn" type="button" id="wh-gripper-open">张开</button><button class="btn" type="button" id="wh-gripper-close">闭合</button></div></div>
           </div>
         </section>
         </div>
@@ -284,6 +288,17 @@ window.WorkbenchHome = (() => {
     if (el("drive").disabled && el("disarm-dialog").open) el("disarm-dialog").close();
     setButton("teach", teaching ? "锁定当前姿态" : "进入重力补偿",
       unlocked && powered && !fault && (teaching || (hold && feedback())));
+    const gripperTarget = Number.isFinite(s.gripper_target) ? s.gripper_target : null;
+    const closeLimit = s.gripper_config?.close_limit ?? 0.1;
+    const openLimit = s.gripper_config?.open_limit ?? 0.9;
+    const gripperLabel = !available || fault ? "未知" : !powered ? "未开启" : running ? "策略控制"
+      : gripperTarget != null && gripperTarget <= closeLimit ? "已闭合"
+      : gripperTarget != null && gripperTarget >= openLimit ? "已张开"
+      : Number.isFinite(s.joints?.[6]) ? `开度 ${Math.round(Math.max(0, Math.min(1, s.joints[6])) * 100)}%` : "可控制";
+    indicator("gripper-state", gripperLabel, !available || fault ? "" : powered && !running ? "good" : "");
+    const canGrip = unlocked && powered && !fault && (teaching || hold);
+    setButton("gripper-open", pending === "gripper-open" ? "张开中…" : "张开", canGrip);
+    setButton("gripper-close", pending === "gripper-close" ? "闭合中…" : "闭合", canGrip);
     setButton("link", linking ? "连接中…" : connection?.connected ? "重新连接" : "连接服务器",
       available && !!selectedUrl() && !pending && !linking && !running);
     setButton("server", pending === "probe" ? "检测中…" : "检测模型",
@@ -501,6 +516,8 @@ window.WorkbenchHome = (() => {
     };
     el("teach").onclick = () => void perform("teach", () => current.state === "teaching"
       ? window.WB.command("hold") : window.WB.command("teach", {require_hold:true}));
+    el("gripper-open").onclick = () => void perform("gripper-open", () => window.WB.command("gripper", {value: 1}));
+    el("gripper-close").onclick = () => void perform("gripper-close", () => window.WB.command("gripper", {value: 0}));
     el("link").onclick = () => void perform("link", async () => {
       gpuError = "";
       await window.WB.command("vla_connect", {server_url:selectedUrl()});

@@ -24,6 +24,8 @@ if [[ -S "$socket" ]]; then rm -f -- "$socket"; fi
 
 ssh -fNT -M -S "$socket" \
     -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
-    -o ConnectTimeout=6 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -L 127.0.0.1:18065:127.0.0.1:18066 \
-    -L 127.0.0.1:18067:127.0.0.1:18067 wmh 9>&-
+    -L 127.0.0.1:18067:127.0.0.1:18067 \
+    -L 127.0.0.1:18068:127.0.0.1:18068 \
+    -L 127.0.0.1:18069:127.0.0.1:18069 wmh 9>&-

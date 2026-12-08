@@ -15,6 +15,10 @@ SERVICE = {
                       "smolvla-train-py312", "smolvla_gpu3_trial_BLbx3ljh/serve.py"),
     "pi05_005000": (18066, "GPU-7b752a3c-f3ce-5a6a-ce21-e884d218280d", 16384,
                     "pi05-lora-py312", "gpu4_vla_eval_20261127/serve_measured.py"),
+    "pi05_v3_001500": (18068, "GPU-7b752a3c-f3ce-5a6a-ce21-e884d218280d", 12288,
+                       "pi05-lora-py312", "real_pi05_full/serve_v3_001500.py"),
+    "pi05_v3_002500": (18069, "GPU-7b752a3c-f3ce-5a6a-ce21-e884d218280d", 12288,
+                       "pi05-lora-py312", "real_pi05_full/serve_v3_002500.py"),
 }
 
 

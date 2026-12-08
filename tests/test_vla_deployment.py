@@ -689,6 +689,52 @@ class VLARunnerLifecycleTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_v3_action_expert_model_registration_and_tunnels(self):
+        from rebot_console import inference_connection, inference_service
+        from scripts import remote_vla_service
+
+        self.assertEqual(DEFAULT_VLA_CONFIG["model_name"], "pi05_v3_001500")
+        self.assertEqual(DEFAULT_VLA_CONFIG["server_url"], "http://127.0.0.1:18068")
+        self.assertEqual(inference_service.MODELS[18068], "pi05_v3_001500")
+        self.assertEqual(inference_service.MODELS[18069], "pi05_v3_002500")
+        self.assertIn("pi05_v3_001500", remote_vla_service.SERVICE)
+        self.assertIn("pi05_v3_002500", remote_vla_service.SERVICE)
+        self.assertEqual(remote_vla_service.SERVICE["pi05_v3_001500"][0], 18068)
+        self.assertEqual(remote_vla_service.SERVICE["pi05_v3_002500"][0], 18069)
+
+        with patch.object(inference_connection.sys, "platform", "linux"):
+            for port, model in (
+                (18065, "pi05_005000"),
+                (18067, "smolvla_005000"),
+                (18068, "pi05_v3_001500"),
+                (18069, "pi05_v3_002500"),
+            ):
+                url = f"http://127.0.0.1:{port}"
+                self.assertEqual(inference_connection.transport_for(url), "ssh")
+                self.assertEqual(inference_service.managed_model(url), model)
+
+        tunnel_script = (Path(__file__).resolve().parents[1] / "scripts/connect_inference_jetson.sh").read_text(encoding="utf-8")
+        self.assertIn("127.0.0.1:18068:127.0.0.1:18068", tunnel_script)
+        self.assertIn("127.0.0.1:18069:127.0.0.1:18069", tunnel_script)
+        self.assertIn("ConnectTimeout=15", tunnel_script)
+
+        with tempfile.TemporaryDirectory() as td:
+            sock = Path(td) / "rebot-wmh.sock"
+            sock.write_text("", encoding="utf-8")
+            seen_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"owned": False, "active": "inactive"}), stderr="")
+
+            with patch.dict(inference_service.os.environ, {"XDG_RUNTIME_DIR": td}), \
+                 patch.object(inference_service.subprocess, "run", side_effect=fake_run):
+                res = inference_service.service_command("status", "pi05_v3_001500")
+            self.assertEqual(res["active"], "inactive")
+            self.assertIn("ConnectTimeout=15", seen_cmds[0])
+            self.assertIn("-S", seen_cmds[0])
+            self.assertIn(str(sock), seen_cmds[0])
+
 
 class MotorDriverPolicyModeTests(unittest.TestCase):
     def test_sdk_worker_policy_mode_slew_limits_and_holds(self):
@@ -873,6 +919,143 @@ class MotorDriverPolicyModeTests(unittest.TestCase):
         for a, b in zip(j1_positions, j1_positions[1:]):
             self.assertLessEqual(abs(b - a), 0.035)
         self.assertEqual(dev.armed, set())
+
+
+class RTCSmoothInferenceTests(unittest.TestCase):
+    def _wait_until(self, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return predicate()
+
+    def test_jpeg_passthrough_and_keepalive_rtc_payload(self):
+        import base64
+        import io
+        from PIL import Image
+        from rebot_console.vla_client import _jpeg_dimensions
+
+        buf = io.BytesIO()
+        Image.new("RGB", (1280, 720), (30, 140, 220)).save(buf, format="JPEG", quality=92)
+        native_jpg = buf.getvalue()
+        self.assertEqual(_jpeg_dimensions(native_jpg), (1280, 720))
+
+        recorded = []
+
+        class RTCRecordingBackend(MockPolicyBackend):
+            def predict(self, obs):
+                recorded.append(obs)
+                chunk = np.zeros((30, 7), dtype=np.float32)
+                chunk[:, :6] = obs["state"][:6]
+                chunk[:, 6] = 1.0
+                return chunk
+
+        server = make_policy_http_server(RTCRecordingBackend(), host="127.0.0.1", port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = PolicyClient()
+        try:
+            for proto in ("json_b64", "b601_npz"):
+                cfg = validate_vla_config({
+                    "server_url": f"http://127.0.0.1:{server.server_port}",
+                    "protocol": proto,
+                    "image_width": 1280,
+                    "image_height": 720,
+                    "rtc_enabled": True,
+                })
+                left_over = [[0.01 * i, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] for i in range(12)]
+                with patch("rebot_console.vla_client.decode_rgb_array", side_effect=(AssertionError("must not decode matching JPEG") if proto == "json_b64" else decode_rgb_array)):
+                    res0 = client.predict(cfg, [0.0] * 7, native_jpg, native_jpg, reset=True, prev_chunk_left_over=left_over, inference_delay=5)
+                    res1 = client.predict(cfg, [0.0] * 7, native_jpg, native_jpg, reset=False, prev_chunk_left_over=left_over, inference_delay=5, execution_horizon=15)
+                self.assertEqual(len(res0["actions"]), 30)
+                self.assertEqual(len(res1["actions"]), 30)
+                self.assertIsNone(recorded[-2]["prev_chunk_left_over"])
+                self.assertIsNotNone(recorded[-1]["prev_chunk_left_over"])
+                self.assertEqual(recorded[-1]["prev_chunk_left_over"].shape, (12, 7))
+                self.assertEqual(recorded[-1]["inference_delay"], 5)
+                self.assertEqual(recorded[-1]["execution_horizon"], 15)
+            # Persistent keep-alive sockets reused (1 entry per protocol path share host:port:timeout)
+            self.assertEqual(len(client._conns), 1)
+            # Sanity check raw JSON base64 byte identity when protocol=json_b64 and matching JPEG
+            encoded = base64.b64encode(native_jpg).decode("ascii")
+            self.assertEqual(base64.b64decode(encoded), native_jpg)
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_chunk_blending_and_exec_settled_trigger(self):
+        from rebot_console.vla_runner import blend_chunk_transition
+
+        old_tail = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] for _ in range(15)]
+        new_chunk = [[0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(30)]
+        blended = blend_chunk_transition(new_chunk, new_cursor=5, old_tail=old_tail, blend_steps=6)
+        # Transition steps must ramp monotonically from near 0 toward 0.30 without any 0.30 step discontinuity.
+        vals = [blended[5 + i][0] for i in range(8)]
+        self.assertLess(vals[0], 0.08)
+        self.assertGreater(vals[5], 0.22)
+        self.assertAlmostEqual(vals[6], 0.30)
+        for a, b in zip([0.0] + vals, vals):
+            self.assertLess(b - a, 0.09)
+
+        # Even if the previous chunk ran completely out (empty tail), fallback_target keeps transition smooth.
+        blended_empty = blend_chunk_transition(
+            new_chunk, new_cursor=5, old_tail=[], blend_steps=6, fallback_target=old_tail[0]
+        )
+        empty_vals = [blended_empty[5 + i][0] for i in range(8)]
+        self.assertLess(empty_vals[0], 0.08)
+        for a, b in zip([0.0] + empty_vals, empty_vals):
+            self.assertLess(b - a, 0.09)
+
+        # Simulate ~80ms latency at 40 Hz (~3-4 steps delayed) and verify runner waits
+        # replan_interval - prefetch_lead executed steps on each arrived chunk before triggering next prefetch.
+        obs_steps = []
+
+        class DelayedRTCBackend(MockPolicyBackend):
+            def predict(self, obs):
+                if not obs["reset"]:
+                    obs_steps.append((len(obs_steps), obs.get("inference_delay"), obs.get("execution_horizon"),
+                                      None if obs.get("prev_chunk_left_over") is None else len(obs["prev_chunk_left_over"])))
+                    time.sleep(0.08)
+                else:
+                    time.sleep(0.04)
+                chunk = np.zeros((40, 7), dtype=np.float32)
+                chunk[:, :6] = obs["state"][:6]
+                chunk[:, 6] = 1.0
+                return chunk
+
+        server = make_policy_http_server(DelayedRTCBackend(), host="127.0.0.1", port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        temp = tempfile.TemporaryDirectory()
+        app = ConsoleApp(temp.name, run_background=False)
+        try:
+            app.command("connect", mode="mock")
+            app.command("enable")
+            app.command("vla_start", config={
+                "server_url": f"http://127.0.0.1:{server.server_port}",
+                "control_hz": 40.0,
+                "replan_interval": 16,
+                "prefetch_lead": 8,
+                "chunk_blend_steps": 6,
+                "rtc_enabled": True,
+                "max_steps": 28,
+            })
+            self.assertTrue(self._wait_until(lambda: not app.vla.status()["running"], timeout=5.0))
+            st = app.vla.status()
+            self.assertEqual(st["phase"], "completed", st.get("error"))
+            # With 8 exec-step settle + ~3-4 step latency (~11-12 steps total cycle), in 28 steps we fetch 2-3 chunks,
+            # NOT ~8 back-to-back immediate refires.
+            self.assertGreaterEqual(len(obs_steps), 2)
+            self.assertLessEqual(len(obs_steps), 3)
+            for _idx, delay, horizon, left_len in obs_steps:
+                self.assertGreaterEqual(delay, 1)
+                self.assertGreaterEqual(horizon, 6)
+                self.assertGreater(left_len, 10)
+        finally:
+            app.close()
+            temp.cleanup()
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

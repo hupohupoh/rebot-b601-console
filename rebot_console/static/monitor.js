@@ -7,6 +7,8 @@ const token = document.querySelector('meta[name="rebot-token"]').content;
 const jointCells = [...get("joints").querySelectorAll("dd")];
 const streams = new Map();
 const modelEndpoints = {
+  pi05_v3_001500: "http://127.0.0.1:18068",
+  pi05_v3_002500: "http://127.0.0.1:18069",
   pi05_005000: "http://127.0.0.1:18065",
   smolvla_005000: "http://127.0.0.1:18067",
 };

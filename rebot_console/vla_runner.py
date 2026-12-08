@@ -1,6 +1,7 @@
 """Safe receding-horizon VLA rollout runner with delta clamping and fail-safe hold."""
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 import time
@@ -18,6 +19,29 @@ def request_timing(result):
     seconds = result.get("inference_s")
     return {"last_inference_ms": round(seconds * 1000, 1) if seconds is not None else None,
             "last_roundtrip_ms": result.get("roundtrip_ms")}
+
+
+def blend_chunk_transition(new_chunk, new_cursor, old_tail, blend_steps, fallback_target=None):
+    """Cosine-blend the start of a newly arrived chunk with the remaining tail of the active chunk."""
+    blended = [list(row) for row in new_chunk]
+    if blend_steps <= 0 or new_cursor >= len(blended):
+        return blended
+    tail = [list(row) for row in (old_tail or ())]
+    if not tail:
+        if fallback_target is None:
+            return blended
+        tail = [list(fallback_target)]
+    n_blend = min(int(blend_steps), len(blended) - new_cursor)
+    while len(tail) < n_blend:
+        tail.append(list(tail[-1]))
+    for idx in range(n_blend):
+        alpha = 0.5 * (1.0 - math.cos(math.pi * (idx + 1) / (n_blend + 1)))
+        old_row = tail[idx]
+        new_row = blended[new_cursor + idx]
+        blended[new_cursor + idx] = [
+            (1.0 - alpha) * old_row[j] + alpha * new_row[j] for j in range(6)
+        ] + [new_row[6] if alpha >= 0.5 else old_row[6]]
+    return blended
 
 
 def clamp_and_validate_action(
@@ -318,10 +342,34 @@ class VLARunner:
             self._thread.start()
             return dict(self._state)
 
-    def _predict(self, cfg, state, front, wrist, reset, archive, prediction):
+    def _client_supports_rtc(self):
+        if isinstance(self.client, PolicyClient):
+            return True
+        predict_fn = getattr(self.client, "predict", None)
+        if predict_fn is None:
+            return False
+        try:
+            sig = inspect.signature(predict_fn)
+        except (TypeError, ValueError):
+            return False
+        return (
+            "prev_chunk_left_over" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+
+    def _predict(self, cfg, state, front, wrist, reset, archive, prediction, *,
+                 prev_chunk_left_over=None, inference_delay=None, execution_horizon=None):
         result = error = None
         try:
-            result = self.client.predict(cfg, state, front, wrist, reset=reset)
+            if not reset and self._client_supports_rtc() and prev_chunk_left_over:
+                result = self.client.predict(
+                    cfg, state, front, wrist, reset=reset,
+                    prev_chunk_left_over=prev_chunk_left_over,
+                    inference_delay=inference_delay,
+                    execution_horizon=execution_horizon,
+                )
+            else:
+                result = self.client.predict(cfg, state, front, wrist, reset=reset)
             return result
         except Exception as exc:
             error = str(exc)
@@ -373,12 +421,17 @@ class VLARunner:
                 )
         except Exception as exc:
             self._safe_hold(control, str(exc), phase="error", stop_event=stop_event)
+            close_fn = getattr(self.client, "close", None)
+            if close_fn:
+                close_fn()
             return
         prediction_id = prediction["prediction_id"] if prediction else None
+        initial_roundtrip_ms = initial_result.get("roundtrip_ms") if initial_result is not None else None
         self._run_loop(cfg, control, cameras, chunk, commanded_pose, self.clock(), stop_event, prediction_id,
-                       fixed=fixed_actions is not None)
+                       fixed=fixed_actions is not None, initial_roundtrip_ms=initial_roundtrip_ms)
 
-    def _start_prefetch(self, cfg, state_vec, front_bytes, wrist_bytes, obs_step):
+    def _start_prefetch(self, cfg, state_vec, front_bytes, wrist_bytes, obs_step, *,
+                        prev_chunk_left_over=None, inference_delay=None, execution_horizon=None):
         with self._prefetch_lock:
             if self._prefetch_future is not None and not self._prefetch_future["done"]:
                 return False
@@ -390,7 +443,12 @@ class VLARunner:
 
         def _worker():
             try:
-                res = self._predict(cfg, state_vec, front_bytes, wrist_bytes, False, archive, prediction)
+                res = self._predict(
+                    cfg, state_vec, front_bytes, wrist_bytes, False, archive, prediction,
+                    prev_chunk_left_over=prev_chunk_left_over,
+                    inference_delay=inference_delay,
+                    execution_horizon=execution_horizon,
+                )
                 slot["result"] = res
             except Exception as exc:
                 slot["error"] = str(exc)
@@ -414,20 +472,28 @@ class VLARunner:
             return self._prefetch_future is not None and not self._prefetch_future["done"]
 
     def _run_loop(self, cfg, control, cameras, initial_chunk, initial_target, initial_chunk_time, stop_event,
-                  prediction_id, *, fixed=False):
+                  prediction_id, *, fixed=False, initial_roundtrip_ms=None):
         period = 1.0 / cfg["control_hz"]
         chunk = list(initial_chunk)
         chunk_cursor = 0
+        chunk_exec_steps = 0
         last_chunk_at = initial_chunk_time
+        chunk_exhausted_at = None
         last_camera_ok_at = initial_chunk_time
         prev_target = list(initial_target)
         replan_interval = int(cfg["replan_interval"])
         prefetch_lead = int(cfg["prefetch_lead"])
+        blend_steps = int(cfg.get("chunk_blend_steps", 8))
         stale_timeout = float(cfg["stale_timeout_s"])
         camera_grace = float(cfg["camera_stale_grace_s"])
         camera_lost_hold = float(cfg["camera_lost_hold_s"])
         max_failures = int(cfg["max_consecutive_failures"])
         max_steps = int(cfg["max_steps"])
+        est_delay_steps = (
+            max(1, min(max(1, len(chunk) - 1), round(float(initial_roundtrip_ms) / 1000.0 * cfg["control_hz"])))
+            if initial_roundtrip_ms is not None
+            else 1
+        )
         step = 0
         consecutive_failures = 0
         chunk_prefetch_sent = False
@@ -466,12 +532,23 @@ class VLARunner:
                             )
                             return
                     elif prefetched["result"]:
-                        chunk = prefetched["result"]["actions"]
+                        raw_new_chunk = prefetched["result"]["actions"]
+                        old_tail = chunk[chunk_cursor:]
                         prediction_id = prefetched["prediction_id"]
                         elapsed_steps = max(0, step - int(prefetched.get("obs_step", step)))
-                        chunk_cursor = min(len(chunk) - 1, elapsed_steps)
+                        new_cursor = min(len(raw_new_chunk) - 1, elapsed_steps)
+                        rt_ms = prefetched["result"].get("roundtrip_ms")
+                        if rt_ms is not None:
+                            measured_delay = max(1, round(float(rt_ms) / 1000.0 * cfg["control_hz"]))
+                            est_delay_steps = max(1, min(max(1, len(raw_new_chunk) - 1), round(0.5 * est_delay_steps + 0.5 * measured_delay)))
+                        chunk = blend_chunk_transition(
+                            raw_new_chunk, new_cursor, old_tail, blend_steps, fallback_target=prev_target
+                        )
+                        chunk_cursor = new_cursor
+                        chunk_exec_steps = 0
                         chunk_prefetch_sent = False
                         last_chunk_at = prefetched["finished_at"] or self.clock()
+                        chunk_exhausted_at = None
                         consecutive_failures = 0
                         with self.lock:
                             self._state["chunks_fetched"] += 1
@@ -498,16 +575,36 @@ class VLARunner:
                         self._state["camera_drops"] += 1
                         self._state["warning"] = cam_warning
 
-                if not fixed and cams_ok and not chunk_prefetch_sent and chunk_cursor >= max(0, replan_interval - prefetch_lead):
+                trigger_exec = max(0, replan_interval - prefetch_lead)
+                lead_budget = max(prefetch_lead, est_delay_steps + max(2, blend_steps + 4))
+                buffer_low = (chunk_exec_steps >= 1 and len(chunk) > lead_budget
+                              and chunk_cursor >= len(chunk) - lead_budget)
+                if not fixed and cams_ok and not chunk_prefetch_sent and (chunk_exec_steps >= trigger_exec or buffer_low):
+                    left_over = [list(row) for row in chunk[chunk_cursor:]] if cfg.get("rtc_enabled", True) else None
+                    exec_horizon = (
+                        min(len(left_over), est_delay_steps + max(6, blend_steps))
+                        if left_over
+                        else None
+                    )
                     with self.lock:
                         if stop_event.is_set():
                             return
-                        if self._start_prefetch(cfg, joints, front_b, wrist_b, step):
+                        if self._start_prefetch(
+                            cfg, joints, front_b, wrist_b, step,
+                            prev_chunk_left_over=left_over,
+                            inference_delay=est_delay_steps,
+                            execution_horizon=exec_horizon,
+                        ):
                             chunk_prefetch_sent = True
 
-                # Only enforce stale_timeout when we are not actively waiting for a brief camera recovery
-                # with remaining safe buffered steps.
-                if cams_ok and now - last_chunk_at > stale_timeout and chunk_cursor >= len(chunk):
+                if chunk_cursor >= len(chunk) and chunk_exhausted_at is None:
+                    chunk_exhausted_at = now
+                elif chunk_cursor < len(chunk):
+                    chunk_exhausted_at = None
+
+                # Only enforce stale_timeout after buffered chunk steps actually run dry while waiting
+                # (never penalizing normal execution time of a 50-step chunk).
+                if cams_ok and chunk_exhausted_at is not None and now - chunk_exhausted_at > stale_timeout:
                     self._safe_hold(
                         control,
                         f"策略动作超时未更新 (>{stale_timeout:.1f} s)",
@@ -571,6 +668,7 @@ class VLARunner:
                                                feedback_timestamp=snap.get("sample_timestamp"),
                                                command_timestamp=command_timestamp)
                     chunk_cursor += 1
+                    chunk_exec_steps += 1
                     self._state["step"] = step
                     self._state["chunk_index"] = chunk_cursor
                     self._state["last_action"] = list(safe_action)
@@ -585,6 +683,10 @@ class VLARunner:
                     deadline = self.clock()
         except Exception as exc:
             self._safe_hold(control, str(exc), phase="error", stop_event=stop_event)
+        finally:
+            close_fn = getattr(self.client, "close", None)
+            if close_fn:
+                close_fn()
 
     def stop(self):
         with self.lock:

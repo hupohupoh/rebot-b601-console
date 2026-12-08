@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import math
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -15,14 +18,14 @@ from .control import ControlError, finite_vector, validate_pose
 DEFAULT_HOME_POSE = [0.0, -0.7, -1.0, 0.0, 0.2, 0.0, 1.0]
 
 DEFAULT_VLA_CONFIG = {
-    "server_url": "http://127.0.0.1:18065",
+    "server_url": "http://127.0.0.1:18068",
     "protocol": "b601_npz",
-    "model_name": "pi05_005000",
+    "model_name": "pi05_v3_001500",
     "front_camera_key": "external",
     "image_width": 1280,
     "image_height": 720,
     "image_resize_mode": "letterbox",
-    "task": "Pick up the white block and place it on A1.",
+    "task": "Pick up the white block and place it on B2.",
     "control_hz": 30.0,
     "replan_interval": 15,
     "prefetch_lead": 5,
@@ -36,7 +39,7 @@ DEFAULT_VLA_CONFIG = {
     "max_initial_jump": 0.35,
     "limit_violation_abort_rad": 0.30,
     "request_timeout_s": 2.0,
-    "stale_timeout_s": 1.5,
+    "stale_timeout_s": 2.5,
     "camera_stale_grace_s": 1.0,
     "camera_lost_hold_s": 3.0,
     "max_consecutive_failures": 2,
@@ -44,6 +47,8 @@ DEFAULT_VLA_CONFIG = {
     "seed": 0,
     "go_home_first": False,
     "home_pose": list(DEFAULT_HOME_POSE),
+    "rtc_enabled": True,
+    "chunk_blend_steps": 8,
 }
 
 
@@ -135,6 +140,10 @@ def validate_vla_config(config):
     velocity_enabled = merged["policy_velocity_enabled"]
     if type(velocity_enabled) is not bool:
         raise ControlError("目标速度开关必须为布尔值")
+    rtc_enabled = merged["rtc_enabled"]
+    if type(rtc_enabled) is not bool:
+        raise ControlError("rtc_enabled 必须为布尔值")
+    chunk_blend_steps = _bounded_int(merged["chunk_blend_steps"], "chunk_blend_steps", 0, 25)
     return {
         "server_url": server_url,
         "protocol": protocol,
@@ -165,6 +174,8 @@ def validate_vla_config(config):
         "seed": seed,
         "go_home_first": go_home_first,
         "home_pose": home_pose,
+        "rtc_enabled": rtc_enabled,
+        "chunk_blend_steps": chunk_blend_steps,
     }
 
 
@@ -217,6 +228,49 @@ def decode_rgb_array(payload_bytes, width=1280, height=720, resize_mode="letterb
         return np.ascontiguousarray(rgb, dtype=np.uint8)
 
 
+def _jpeg_dimensions(payload_bytes):
+    """Read (width, height) from a JPEG SOF header without decoding pixel data."""
+    if not isinstance(payload_bytes, (bytes, bytearray)) or len(payload_bytes) < 4:
+        return None
+    data = memoryview(payload_bytes)
+    if data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    pos = 2
+    n = len(data)
+    while pos + 3 < n:
+        while pos < n and data[pos] != 0xFF:
+            pos += 1
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = (data[pos] << 8) | data[pos + 1]
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if seg_len >= 7:
+                height = (data[pos + 3] << 8) | data[pos + 4]
+                width = (data[pos + 5] << 8) | data[pos + 6]
+                return width, height
+            return None
+        pos += seg_len
+    return None
+
+
+def _encode_matching_jpeg_b64(payload_bytes, width, height, resize_mode):
+    """Avoid CPU JPEG decode+re-encode when camera frames already match the target size."""
+    if _jpeg_dimensions(payload_bytes) == (width, height):
+        return base64.b64encode(payload_bytes).decode("ascii")
+    rgb = decode_rgb_array(payload_bytes, width, height, resize_mode)
+    return base64.b64encode(encode_jpeg_bytes(rgb)).decode("ascii")
+
+
 def encode_jpeg_bytes(rgb_array, quality=85):
     """Encode an RGB uint8 numpy array into compact JPEG bytes for JSON transport."""
     try:
@@ -248,6 +302,62 @@ def validate_action_chunk(raw_actions):
 class PolicyClient:
     """Client for remote VLA policy inference servers (`b601_npz` or `json_b64`)."""
 
+    def __init__(self):
+        self._conn_lock = threading.Lock()
+        self._conns = {}
+
+    def close(self):
+        with self._conn_lock:
+            conns = list(self._conns.values())
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _post_keepalive(self, url, body, headers, timeout):
+        parsed = urlsplit(url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        key = (parsed.scheme, parsed.netloc, round(float(timeout), 3))
+        req_headers = dict(headers)
+        req_headers["Connection"] = "keep-alive"
+        req_headers["Content-Length"] = str(len(body))
+
+        with self._conn_lock:
+            for attempt in range(2):
+                conn = self._conns.get(key)
+                if conn is None:
+                    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+                    conn = cls(parsed.hostname, parsed.port, timeout=timeout)
+                    self._conns[key] = conn
+                try:
+                    if conn.sock is None:
+                        conn.connect()
+                        if conn.sock is not None:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.request("POST", path, body=body, headers=req_headers)
+                    resp = conn.getresponse()
+                    response_body = resp.read()
+                    return resp.status, response_body
+                except TimeoutError:
+                    self._conns.pop(key, None)
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise
+                except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, OSError):
+                    self._conns.pop(key, None)
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if attempt == 1:
+                        raise
+
     def health(self, server_url, timeout=2.0):
         base = validate_server_url(server_url)
         last_exc = None
@@ -269,21 +379,32 @@ class PolicyClient:
                 break
         raise ControlError(f"无法连接推理服务 {base}: {last_exc}")
 
-    def predict(self, config, state, front_bytes, wrist_bytes, reset=False):
+    def predict(
+        self,
+        config,
+        state,
+        front_bytes,
+        wrist_bytes,
+        reset=False,
+        prev_chunk_left_over=None,
+        inference_delay=None,
+        execution_horizon=None,
+    ):
         import numpy as np
 
         state_vec = finite_vector(state, 7)
         width = int(config["image_width"])
         height = int(config["image_height"])
         resize_mode = config["image_resize_mode"]
-        front_rgb = decode_rgb_array(front_bytes, width, height, resize_mode)
-        wrist_rgb = decode_rgb_array(wrist_bytes, width, height, resize_mode)
         front_key = config["front_camera_key"]
         protocol = config["protocol"]
         timeout = float(config["request_timeout_s"])
         base = validate_server_url(config["server_url"])
+        use_rtc = (not reset) and bool(config.get("rtc_enabled", True)) and bool(prev_chunk_left_over)
 
         if protocol == "b601_npz":
+            front_rgb = decode_rgb_array(front_bytes, width, height, resize_mode)
+            wrist_rgb = decode_rgb_array(wrist_bytes, width, height, resize_mode)
             buf = io.BytesIO()
             payload_arrays = {
                 "model": np.array(config["model_name"]),
@@ -294,38 +415,50 @@ class PolicyClient:
                 front_key: front_rgb,
                 "wrist": wrist_rgb,
             }
+            if use_rtc:
+                payload_arrays["prev_chunk_left_over"] = np.asarray(prev_chunk_left_over, dtype=np.float32)
+                if inference_delay is not None:
+                    payload_arrays["inference_delay"] = np.array(int(inference_delay), dtype=np.int64)
+                if execution_horizon is not None:
+                    payload_arrays["execution_horizon"] = np.array(int(execution_horizon), dtype=np.int64)
             np.savez(buf, **payload_arrays)
             body = buf.getvalue()
             url = base + "/"
             headers = {"Content-Type": "application/octet-stream"}
         else:
-            front_b64 = base64.b64encode(encode_jpeg_bytes(front_rgb)).decode("ascii")
-            wrist_b64 = base64.b64encode(encode_jpeg_bytes(wrist_rgb)).decode("ascii")
-            body = json.dumps(
-                {
-                    "model": config["model_name"],
-                    "seed": int(config["seed"]),
-                    "reset": bool(reset),
-                    "task": config["task"],
-                    "state": state_vec,
-                    "images": {front_key: front_b64, "wrist": wrist_b64},
-                },
-                allow_nan=False,
-            ).encode("utf-8")
+            front_b64 = _encode_matching_jpeg_b64(front_bytes, width, height, resize_mode)
+            wrist_b64 = _encode_matching_jpeg_b64(wrist_bytes, width, height, resize_mode)
+            payload_obj = {
+                "model": config["model_name"],
+                "seed": int(config["seed"]),
+                "reset": bool(reset),
+                "task": config["task"],
+                "state": state_vec,
+                "images": {front_key: front_b64, "wrist": wrist_b64},
+            }
+            if use_rtc:
+                payload_obj["prev_chunk_left_over"] = [
+                    [float(val) for val in row[:7]] for row in prev_chunk_left_over
+                ]
+                if inference_delay is not None:
+                    payload_obj["inference_delay"] = int(inference_delay)
+                if execution_horizon is not None:
+                    payload_obj["execution_horizon"] = int(execution_horizon)
+            body = json.dumps(payload_obj, allow_nan=False).encode("utf-8")
             url = base + "/predict"
             headers = {"Content-Type": "application/json"}
 
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         sent = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                response_body = resp.read()
+            status, response_body = self._post_keepalive(url, body, headers, timeout)
             roundtrip_ms = (time.monotonic() - sent) * 1000
+            if status >= 400:
+                detail = response_body.decode("utf-8", errors="replace").strip()
+                raise ControlError(f"推理请求失败 (HTTP {status}): {detail[:200]}")
             data = json.loads(response_body.decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
-            raise ControlError(f"推理请求失败 (HTTP {exc.code}): {detail[:200]}") from exc
-        except (OSError, TimeoutError, ValueError) as exc:
+        except ControlError:
+            raise
+        except (http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
             raise ControlError(f"推理通信超时或失败: {exc}") from exc
 
         if not isinstance(data, dict):
@@ -336,4 +469,5 @@ class PolicyClient:
             "inference_s": float(data["inference_s"]) if data.get("inference_s") is not None else None,
             "roundtrip_ms": round(roundtrip_ms, 1),
             "model": str(data.get("model") or config["model_name"]),
+            "rtc_used": bool(data.get("rtc_used", False)),
         }
