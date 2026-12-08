@@ -7,7 +7,7 @@
       ['服务连接', [
         ['server_url', '服务地址', 'url', 500],
         ['model_name', '模型标识', 'text', 120],
-        ['protocol', '请求协议', [['b601_npz', 'NPZ'], ['json_b64', 'JSON · Base64']]],
+        ['protocol', '请求协议', [['b601_npz', 'NPZ'], ['json_b64', 'JSON · Base64'], ['b601_jpeg', '二进制 JPEG · 极速']]],
         ['seed', '随机种子', 0, 2147483647, 1],
       ]],
       ['图像输入', [

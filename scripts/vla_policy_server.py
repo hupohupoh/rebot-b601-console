@@ -12,6 +12,8 @@ import base64
 import io
 import json
 import os
+import socket
+import struct
 import threading
 import time
 import traceback
@@ -21,8 +23,10 @@ from pathlib import Path
 import numpy as np
 
 
-def _decode_image_b64(encoded):
-    raw = base64.b64decode(encoded)
+BINARY_JPEG_MAGIC = b"B601JPG1"
+
+
+def _decode_image_bytes(raw):
     try:
         import cv2
 
@@ -36,6 +40,10 @@ def _decode_image_b64(encoded):
 
     with Image.open(io.BytesIO(raw)) as img:
         return np.ascontiguousarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def _decode_image_b64(encoded):
+    return _decode_image_bytes(base64.b64decode(encoded))
 
 
 def _optional_rtc_fields(prev_raw, delay_raw, horizon_raw):
@@ -54,6 +62,38 @@ def _optional_rtc_fields(prev_raw, delay_raw, horizon_raw):
 
 
 def _extract_observation(content_type, body):
+    if body.startswith(BINARY_JPEG_MAGIC):
+        if len(body) < 12:
+            raise ValueError("Truncated b601_jpeg header")
+        meta_len = struct.unpack(">I", body[8:12])[0]
+        header_end = 12 + meta_len
+        if header_end > len(body):
+            raise ValueError("Invalid b601_jpeg metadata length")
+        data = json.loads(body[12:header_end].decode("utf-8"))
+        pos = header_end
+        images = {}
+        for cam, img_len in data.get("images") or ():
+            size = int(img_len)
+            if size < 0 or pos + size > len(body):
+                raise ValueError(f"Invalid b601_jpeg image slice for {cam}")
+            images[str(cam)] = _decode_image_bytes(body[pos : pos + size])
+            pos += size
+        if pos != len(body):
+            raise ValueError("Trailing bytes in b601_jpeg payload")
+        return {
+            "model": str(data.get("model", "default")),
+            "seed": int(data.get("seed", 0)),
+            "reset": bool(data.get("reset", False)),
+            "task": str(data["task"]),
+            "state": np.asarray(data["state"], dtype=np.float32),
+            "images": images,
+            **_optional_rtc_fields(
+                data.get("prev_chunk_left_over"),
+                data.get("inference_delay"),
+                data.get("execution_horizon"),
+            ),
+        }
+
     if "application/json" in (content_type or "").lower():
         data = json.loads(body.decode("utf-8"))
         model = str(data.get("model", "default"))
@@ -133,6 +173,8 @@ class LeRobotPolicyBackend:
         rtc_enabled=False,
         rtc_execution_horizon=10,
         rtc_max_guidance_weight=10.0,
+        num_inference_steps=None,
+        compile_denoise=False,
     ):
         os.environ.update(
             HF_HUB_OFFLINE="1",
@@ -227,6 +269,18 @@ class LeRobotPolicyBackend:
 
         self.cfg = cfg
         self._rtc_enabled = bool(rtc_enabled and policy_type in ("pi05", "pi05_lora"))
+        if num_inference_steps is not None and hasattr(cfg, "num_inference_steps"):
+            cfg.num_inference_steps = max(1, int(num_inference_steps))
+            if hasattr(self.policy, "config") and hasattr(self.policy.config, "num_inference_steps"):
+                self.policy.config.num_inference_steps = cfg.num_inference_steps
+        self._compile_denoise = bool(
+            compile_denoise and device == "cuda" and policy_type in ("pi05", "pi05_lora")
+        )
+        if self._compile_denoise:
+            if hasattr(torch, "set_float32_matmul_precision"):
+                torch.set_float32_matmul_precision("high")
+            self.policy.model.denoise_step = torch.compile(self.policy.model.denoise_step, mode="default")
+            self.policy.model._embed_images = torch.compile(self.policy.model._embed_images, mode="default")
         self.pre, self.post = make_pre_post_processors(
             cfg,
             pretrained_path=str(self.checkpoint),
@@ -245,6 +299,31 @@ class LeRobotPolicyBackend:
 
     def camera_keys(self):
         return [key.split("observation.images.", 1)[1] for key in self.expected_image_keys]
+
+    def warmup(self):
+        """Run one forward (and one Guided RTC if enabled) dummy pass to finish compile graphs."""
+        dummy_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        images = {cam: dummy_img for cam in self.camera_keys()}
+        obs = {
+            "model": self.model_name,
+            "seed": 0,
+            "reset": True,
+            "task": "Pick up the white block and place it on B2.",
+            "state": np.zeros(7, dtype=np.float32),
+            "images": images,
+        }
+        first = self.predict(obs)
+        if self._rtc_enabled and self._action_normalizer is not None:
+            rtc_obs = dict(obs)
+            rtc_obs.update(
+                reset=False,
+                prev_chunk_left_over=first[: min(25, len(first))],
+                inference_delay=5,
+                execution_horizon=15,
+            )
+            self.predict(rtc_obs)
+        if self.device == "cuda":
+            self.torch.cuda.synchronize()
 
     def predict(self, obs):
         torch = self.torch
@@ -268,6 +347,8 @@ class LeRobotPolicyBackend:
                 arr = incoming.get("external")
             if arr is None:
                 raise ValueError(f"Missing required camera observation: {cam}")
+            if not arr.flags.writeable:
+                arr = arr.copy()
             batch[full_key] = torch.from_numpy(arr).permute(2, 0, 1).float().div(255.0).unsqueeze(0)
 
         # Guided RTC calls torch.autograd.grad inside denoise_step, which fails under inference_mode().
@@ -308,6 +389,13 @@ def make_policy_http_server(backend, host="127.0.0.1", port=18065, device="cpu")
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self):
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
         def log_message(self, fmt, *args):
             pass
 
@@ -330,6 +418,8 @@ def make_policy_http_server(backend, host="127.0.0.1", port=18065, device="cpu")
                     "device": device,
                     "camera_keys": backend.camera_keys(),
                     "rtc_enabled": bool(getattr(backend, "_rtc_enabled", False)),
+                    "compile_denoise": bool(getattr(backend, "_compile_denoise", False)),
+                    "num_inference_steps": getattr(getattr(backend, "cfg", None), "num_inference_steps", None),
                 }
             )
 
@@ -384,6 +474,8 @@ def main(argv=None):
     parser.add_argument("--rtc", action="store_true")
     parser.add_argument("--rtc-execution-horizon", type=int, default=10)
     parser.add_argument("--rtc-max-guidance-weight", type=float, default=10.0)
+    parser.add_argument("--num-inference-steps", type=int, default=None)
+    parser.add_argument("--compile-denoise", action="store_true")
     args = parser.parse_args(argv)
 
     if args.mode == "mock":
@@ -403,8 +495,12 @@ def main(argv=None):
             rtc_enabled=args.rtc,
             rtc_execution_horizon=args.rtc_execution_horizon,
             rtc_max_guidance_weight=args.rtc_max_guidance_weight,
+            num_inference_steps=args.num_inference_steps,
+            compile_denoise=args.compile_denoise,
         )
         device = args.device
+        if args.compile_denoise:
+            backend.warmup()
     if args.model_name:
         backend.model_name = args.model_name
 

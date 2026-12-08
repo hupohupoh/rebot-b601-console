@@ -955,7 +955,7 @@ class RTCSmoothInferenceTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = PolicyClient()
         try:
-            for proto in ("json_b64", "b601_npz"):
+            for proto in ("json_b64", "b601_npz", "b601_jpeg"):
                 cfg = validate_vla_config({
                     "server_url": f"http://127.0.0.1:{server.server_port}",
                     "protocol": proto,
@@ -964,7 +964,8 @@ class RTCSmoothInferenceTests(unittest.TestCase):
                     "rtc_enabled": True,
                 })
                 left_over = [[0.01 * i, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] for i in range(12)]
-                with patch("rebot_console.vla_client.decode_rgb_array", side_effect=(AssertionError("must not decode matching JPEG") if proto == "json_b64" else decode_rgb_array)):
+                no_decode = proto in ("json_b64", "b601_jpeg")
+                with patch("rebot_console.vla_client.decode_rgb_array", side_effect=(AssertionError("must not decode matching JPEG") if no_decode else decode_rgb_array)):
                     res0 = client.predict(cfg, [0.0] * 7, native_jpg, native_jpg, reset=True, prev_chunk_left_over=left_over, inference_delay=5)
                     res1 = client.predict(cfg, [0.0] * 7, native_jpg, native_jpg, reset=False, prev_chunk_left_over=left_over, inference_delay=5, execution_horizon=15)
                 self.assertEqual(len(res0["actions"]), 30)
@@ -974,6 +975,22 @@ class RTCSmoothInferenceTests(unittest.TestCase):
                 self.assertEqual(recorded[-1]["prev_chunk_left_over"].shape, (12, 7))
                 self.assertEqual(recorded[-1]["inference_delay"], 5)
                 self.assertEqual(recorded[-1]["execution_horizon"], 15)
+
+            # Verify b601_jpeg at 224x224 shrinks frames before upload while preserving RTC payload.
+            cfg_224 = validate_vla_config({
+                "server_url": f"http://127.0.0.1:{server.server_port}",
+                "protocol": "b601_jpeg",
+                "image_width": 224,
+                "image_height": 224,
+                "image_resize_mode": "letterbox",
+                "rtc_enabled": True,
+            })
+            res_224 = client.predict(cfg_224, [0.0] * 7, native_jpg, native_jpg, reset=False, prev_chunk_left_over=left_over, inference_delay=6, execution_horizon=14)
+            self.assertEqual(len(res_224["actions"]), 30)
+            self.assertEqual(recorded[-1]["images"]["external"].shape, (224, 224, 3))
+            self.assertEqual(recorded[-1]["images"]["wrist"].shape, (224, 224, 3))
+            self.assertEqual(recorded[-1]["inference_delay"], 6)
+            self.assertEqual(recorded[-1]["execution_horizon"], 14)
             # Persistent keep-alive sockets reused (1 entry per protocol path share host:port:timeout)
             self.assertEqual(len(client._conns), 1)
             # Sanity check raw JSON base64 byte identity when protocol=json_b64 and matching JPEG

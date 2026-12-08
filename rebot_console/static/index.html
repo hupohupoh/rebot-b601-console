@@ -51,10 +51,10 @@
           <article class="panel vla-panel"><div class="section-heading"><h2>VLA 自主策略执行</h2><span class="badge neutral" id="vla-phase-badge">待机</span></div>
           <div class="vla-grid">
             <div><label class="field-label" for="vla-server-url">推理服务地址</label><input id="vla-server-url" type="text" maxlength="200" placeholder="http://127.0.0.1:18068"></div>
-            <div><label class="field-label" for="vla-protocol">通信协议</label><select id="vla-protocol"><option value="b601_npz">b601_npz (兼容 eval server)</option><option value="json_b64">json_b64 (轻量 JPEG)</option></select></div>
+            <div><label class="field-label" for="vla-protocol">通信协议</label><select id="vla-protocol"><option value="b601_npz">b601_npz (兼容 eval server)</option><option value="json_b64">json_b64 (轻量 JPEG)</option><option value="b601_jpeg">b601_jpeg (二进制 JPEG · 极速)</option></select></div>
             <div><label class="field-label" for="vla-model-name">模型标识</label><input id="vla-model-name" type="text" maxlength="120" placeholder="pi05_v3_001500"></div>
             <div><label class="field-label" for="vla-front-key">前视字段名</label><select id="vla-front-key"><option value="external">external</option><option value="front">front</option></select></div>
-            <div><label class="field-label" for="vla-resolution">推理分辨率</label><select id="vla-resolution"><option value="1280x720">1280×720 (原生 720P)</option><option value="640x480">640×480 (兼容旧模型)</option></select></div>
+            <div><label class="field-label" for="vla-resolution">推理分辨率</label><select id="vla-resolution"><option value="1280x720">1280×720 (原生 720P)</option><option value="448x252">448×252 (高清低延迟 · 推荐)</option><option value="320x180">320×180 (轻量低延迟)</option><option value="640x480">640×480 (兼容旧模型)</option><option value="224x224">224×224 (极限压缩 · 慎选)</option></select></div>
           </div>
           <div class="vla-task-row">
             <div><label class="field-label" for="vla-target-preset">目标位置快捷选择</label><select id="vla-target-preset"><option value="custom">自定义指令</option><option value="A1">A1</option><option value="A2">A2</option><option value="A3">A3</option><option value="B1">B1</option><option value="B2">B2</option><option value="B3">B3</option><option value="C1">C1</option><option value="C2">C2</option><option value="C3">C3</option></select></div>

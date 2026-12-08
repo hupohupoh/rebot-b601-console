@@ -7,6 +7,7 @@ import io
 import json
 import math
 import socket
+import struct
 import threading
 import time
 import urllib.error
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .control import ControlError, finite_vector, validate_pose
 
+BINARY_JPEG_MAGIC = b"B601JPG1"
 DEFAULT_HOME_POSE = [0.0, -0.7, -1.0, 0.0, 0.2, 0.0, 1.0]
 
 DEFAULT_VLA_CONFIG = {
@@ -95,8 +97,8 @@ def validate_vla_config(config):
     merged = {**DEFAULT_VLA_CONFIG, **config}
     server_url = validate_server_url(merged["server_url"])
     protocol = merged["protocol"]
-    if protocol not in ("b601_npz", "json_b64"):
-        raise ControlError("推理协议仅支持 b601_npz 或 json_b64")
+    if protocol not in ("b601_npz", "json_b64", "b601_jpeg"):
+        raise ControlError("推理协议仅支持 b601_npz、json_b64 或 b601_jpeg")
     model_name = str(merged["model_name"]).strip()
     if not model_name or len(model_name) > 120:
         raise ControlError("模型名称长度应为 1–120 字符")
@@ -263,12 +265,17 @@ def _jpeg_dimensions(payload_bytes):
     return None
 
 
-def _encode_matching_jpeg_b64(payload_bytes, width, height, resize_mode):
+def _prepare_jpeg_bytes(payload_bytes, width, height, resize_mode, quality=90):
     """Avoid CPU JPEG decode+re-encode when camera frames already match the target size."""
     if _jpeg_dimensions(payload_bytes) == (width, height):
-        return base64.b64encode(payload_bytes).decode("ascii")
+        return bytes(payload_bytes)
     rgb = decode_rgb_array(payload_bytes, width, height, resize_mode)
-    return base64.b64encode(encode_jpeg_bytes(rgb)).decode("ascii")
+    return encode_jpeg_bytes(rgb, quality=quality)
+
+
+def _encode_matching_jpeg_b64(payload_bytes, width, height, resize_mode):
+    """Encode camera frames as Base64 JPEG, skipping re-encode when size already matches."""
+    return base64.b64encode(_prepare_jpeg_bytes(payload_bytes, width, height, resize_mode, quality=85)).decode("ascii")
 
 
 def encode_jpeg_bytes(rgb_array, quality=85):
@@ -300,7 +307,7 @@ def validate_action_chunk(raw_actions):
 
 
 class PolicyClient:
-    """Client for remote VLA policy inference servers (`b601_npz` or `json_b64`)."""
+    """Client for remote VLA policy inference servers (`b601_npz`, `json_b64`, or `b601_jpeg`)."""
 
     def __init__(self):
         self._conn_lock = threading.Lock()
@@ -424,6 +431,29 @@ class PolicyClient:
             np.savez(buf, **payload_arrays)
             body = buf.getvalue()
             url = base + "/"
+            headers = {"Content-Type": "application/octet-stream"}
+        elif protocol == "b601_jpeg":
+            front_jpg = _prepare_jpeg_bytes(front_bytes, width, height, resize_mode, quality=90)
+            wrist_jpg = _prepare_jpeg_bytes(wrist_bytes, width, height, resize_mode, quality=90)
+            meta = {
+                "model": config["model_name"],
+                "seed": int(config["seed"]),
+                "reset": bool(reset),
+                "task": config["task"],
+                "state": state_vec,
+                "images": [[front_key, len(front_jpg)], ["wrist", len(wrist_jpg)]],
+            }
+            if use_rtc:
+                meta["prev_chunk_left_over"] = [
+                    [float(val) for val in row[:7]] for row in prev_chunk_left_over
+                ]
+                if inference_delay is not None:
+                    meta["inference_delay"] = int(inference_delay)
+                if execution_horizon is not None:
+                    meta["execution_horizon"] = int(execution_horizon)
+            meta_bytes = json.dumps(meta, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            body = BINARY_JPEG_MAGIC + struct.pack(">I", len(meta_bytes)) + meta_bytes + front_jpg + wrist_jpg
+            url = base + "/predict"
             headers = {"Content-Type": "application/octet-stream"}
         else:
             front_b64 = _encode_matching_jpeg_b64(front_bytes, width, height, resize_mode)
