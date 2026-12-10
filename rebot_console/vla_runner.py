@@ -142,6 +142,11 @@ class VLARunner:
         self._is_fixed = False
         self._control_mode = "policy"
         self._manual_q = None
+        self._manual_cmd_q = None
+        self._manual_interp_start = None
+        self._manual_interp_goal = None
+        self._manual_interp_start_t = 0.0
+        self._manual_interp_duration = 0.0
         self._manual_pos = None
         self._manual_rot = None
         self._resume_requested = False
@@ -286,8 +291,29 @@ class VLARunner:
             raise ControlError(f"{label} 需在 {lo} 到 {hi} 之间")
         return val
 
+    def _set_manual_interp(self, goal_q, *, min_duration_s=0.0, speed_rad_s=0.6):
+        now = self.clock()
+        start_q = list(self._manual_cmd_q or goal_q)
+        max_delta = max(abs(g - s) for g, s in zip(goal_q[:6], start_q[:6]))
+        if min_duration_s <= 0.0 and max_delta <= 1e-6:
+            duration = 0.0
+        else:
+            duration = max(float(min_duration_s), min(3.0, max_delta / max(0.05, float(speed_rad_s))))
+        self._manual_interp_start = start_q
+        self._manual_interp_goal = list(goal_q)
+        self._manual_interp_start_t = now
+        self._manual_interp_duration = duration
+
+    def _sample_manual_interp(self, now):
+        goal = self._manual_interp_goal or self._manual_q
+        start = self._manual_interp_start or goal
+        if self._manual_interp_duration <= 1e-6:
+            return list(goal)
+        alpha = clamp((now - self._manual_interp_start_t) / self._manual_interp_duration, 0.0, 1.0)
+        return [s + alpha * (g - s) for s, g in zip(start[:6], goal[:6])] + [float(goal[6] >= 0.5)]
+
     def takeover(self):
-        """Pause autonomous VLA policy in place and switch to 30 Hz recorded manual Cartesian control."""
+        """Pause autonomous VLA policy in place and switch to 50 Hz linearly interpolated manual Cartesian control."""
         with self.lock:
             if not self._state["running"] or self._stop_event.is_set():
                 raise ControlError("当前没有正在运行的模型推理")
@@ -302,6 +328,8 @@ class VLARunner:
             last = self._state.get("last_action") or joints
             grip = float(last[6] >= 0.5)
             self._manual_q = list(anchored[:6]) + [grip]
+            self._manual_cmd_q = list(self._manual_q)
+            self._set_manual_interp(self._manual_q, min_duration_s=0.0)
             self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
             with self._prefetch_lock:
                 self._prefetch_future = None
@@ -337,10 +365,14 @@ class VLARunner:
             if mode == "gripper":
                 if "gripper" not in payload or payload["gripper"] is None:
                     raise ControlError("缺少夹爪目标参数")
+                if self._manual_interp_goal is not None:
+                    self._manual_interp_goal[6] = self._manual_q[6]
             elif mode == "hold_here":
                 _, joints = self._read_robot_state(self._control)
                 anchored = initial_target(joints, self._config)
                 self._manual_q[:6] = list(anchored[:6])
+                self._manual_cmd_q = list(self._manual_q)
+                self._set_manual_interp(self._manual_q, min_duration_s=0.0)
                 self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
             elif mode == "delta":
                 dx = self._num(payload, "dx_mm", "dX", -50.0, 50.0, 0.0)
@@ -369,6 +401,7 @@ class VLARunner:
                     raise ControlError("目标位姿超出可达空间、接近奇异位或触及关节限位，已保持原位")
                 self._manual_q[:6] = [float(v) for v in res.q]
                 self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
+                self._set_manual_interp(self._manual_q, min_duration_s=0.08, speed_rad_s=0.6)
             elif mode == "absolute":
                 x_mm = self._num(payload, "x_mm", "X 坐标", -900.0, 900.0)
                 y_mm = self._num(payload, "y_mm", "Y 坐标", -900.0, 900.0)
@@ -387,6 +420,7 @@ class VLARunner:
                     raise ControlError("输入的绝对位姿不可达或关节跳变过大，请调整坐标或角度")
                 self._manual_q[:6] = [float(v) for v in res.q]
                 self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
+                self._set_manual_interp(self._manual_q, min_duration_s=0.16, speed_rad_s=0.55)
             else:
                 raise ControlError("未知手动控制指令模式")
 
@@ -475,6 +509,11 @@ class VLARunner:
             self._is_fixed = fixed_actions is not None
             self._control_mode = "policy"
             self._manual_q = None
+            self._manual_cmd_q = None
+            self._manual_interp_start = None
+            self._manual_interp_goal = None
+            self._manual_interp_start_t = 0.0
+            self._manual_interp_duration = 0.0
             self._manual_pos = None
             self._manual_rot = None
             self._resume_requested = False
@@ -650,6 +689,8 @@ class VLARunner:
     def _run_loop(self, cfg, control, cameras, initial_chunk, start_target, initial_chunk_time, stop_event,
                   prediction_id, *, fixed=False, initial_roundtrip_ms=None):
         period = 1.0 / cfg["control_hz"]
+        manual_period = 1.0 / 50.0
+        manual_next_record_at = None
         chunk = list(initial_chunk)
         chunk_cursor = 0
         chunk_exec_steps = 0
@@ -704,6 +745,9 @@ class VLARunner:
 
                 if is_manual:
                     now = self.clock()
+                    if manual_next_record_at is None:
+                        manual_next_record_at = now
+                        deadline = now
                     front_b, wrist_b, cam_warning, cams_ok = self._read_cameras(cameras, joints, camera_grace)
                     if cams_ok:
                         last_camera_ok_at = now
@@ -774,11 +818,14 @@ class VLARunner:
                                 if not stop_event.is_set() and self._start_prefetch(cfg, joints, front_b, wrist_b, step, reset=True):
                                     self._resume_in_flight = True
 
-                    if not resumed_to_policy:
+                    if resumed_to_policy:
+                        manual_next_record_at = None
+                        deadline = self.clock()
+                    else:
                         with self.lock:
                             if stop_event.is_set():
                                 return
-                            manual_goal = list(self._manual_q)
+                            manual_goal = self._sample_manual_interp(now)
                             ee_target_snapshot = dict(self._state["manual_target_pose"]) if self._state["manual_target_pose"] else None
                         safe_manual, was_clamped = clamp_and_validate_action(
                             manual_goal,
@@ -793,24 +840,29 @@ class VLARunner:
                             safe_manual[6] = float(manual_goal[6] >= 0.5)
                             command_timestamp = time.monotonic()
                             control.policy_target(safe_manual)
+                            self._manual_cmd_q = list(safe_manual)
                             prev_target = safe_manual
-                            step += 1
-                            manual_steps += 1
-                            if self._recording:
-                                self._recording.append(
-                                    step, joints, safe_manual, front_b, wrist_b,
-                                    snap.get("motor_gripper_rad"),
-                                    feedback_timestamp=snap.get("sample_timestamp"),
-                                    command_timestamp=command_timestamp,
-                                    control_source="manual",
-                                    ee_target_pose=ee_target_snapshot,
-                                )
-                            self._state["step"] = step
-                            self._state["manual_steps"] = manual_steps
                             self._state["last_action"] = list(safe_manual)
                             if was_clamped:
                                 self._state["clamped_steps"] += 1
-                        deadline += period
+                            if now >= manual_next_record_at:
+                                step += 1
+                                manual_steps += 1
+                                if self._recording:
+                                    self._recording.append(
+                                        step, joints, safe_manual, front_b, wrist_b,
+                                        snap.get("motor_gripper_rad"),
+                                        feedback_timestamp=snap.get("sample_timestamp"),
+                                        command_timestamp=command_timestamp,
+                                        control_source="manual",
+                                        ee_target_pose=ee_target_snapshot,
+                                    )
+                                self._state["step"] = step
+                                self._state["manual_steps"] = manual_steps
+                                manual_next_record_at += period
+                                if now - manual_next_record_at > 0.1:
+                                    manual_next_record_at = now + period
+                        deadline += manual_period
                         delay = deadline - self.clock()
                         if delay > 0:
                             stop_event.wait(delay)

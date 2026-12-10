@@ -35,7 +35,7 @@ window.WorkbenchHome = (() => {
   const gpuChoices = new Map();
   let gpuInfo, gpuRequest, gpuTimer, gpuError = "";
   const draft = {model: "", type: "pick", target: "A1", custom: ""};
-  const teleop = {tier: 1, frame: "base", busy: false, lastKeyAt: 0, absEdited: false};
+  const teleop = {tier: 1, frame: "base", busy: false, lastKeyAt: 0, absEdited: false, held: new Set(), holdTimer: null};
   let root, current, pending = "", savedModel = "", savedTask = "", savedUrl = "";
   const el = id => root.querySelector("#wh-" + id);
   const online = () => Boolean(window.WB.online && current);
@@ -646,6 +646,54 @@ window.WorkbenchHome = (() => {
     void perform("takeover", () => window.WB.command(isManual ? "vla_resume" : "vla_takeover"));
   }
 
+  function clearHeldTeleop() {
+    teleop.held.clear();
+    if (teleop.holdTimer) {
+      clearInterval(teleop.holdTimer);
+      teleop.holdTimer = null;
+    }
+  }
+
+  function sendHeldTeleopTick() {
+    if (!teleop.held.size || !root || !current?.vla?.running || current.vla.control_mode !== "manual") {
+      clearHeldTeleop();
+      return;
+    }
+    if (teleop.busy) return;
+    const tier = stepTiers[teleop.tier] || stepTiers[1];
+    const payload = {mode: "delta", frame: teleop.frame};
+    let hasDelta = false;
+    for (const actionId of teleop.held) {
+      const spec = teleopActions[actionId];
+      if (!spec) continue;
+      const stepVal = spec.axis.endsWith("_mm") ? tier.mm * spec.sign : tier.deg * spec.sign;
+      payload[spec.axis] = (payload[spec.axis] || 0) + stepVal;
+      hasDelta = true;
+    }
+    if (!hasDelta) return;
+    teleop.absEdited = false;
+    void sendManualCartesian(payload);
+  }
+
+  function startHeldTeleop(actionId) {
+    if (!teleopActions[actionId]) return;
+    const wasEmpty = teleop.held.size === 0;
+    teleop.held.add(actionId);
+    if (wasEmpty) {
+      sendHeldTeleopTick();
+      teleop.holdTimer = setInterval(sendHeldTeleopTick, 60);
+    }
+  }
+
+  function stopHeldTeleop(actionId) {
+    if (actionId) teleop.held.delete(actionId);
+    else teleop.held.clear();
+    if (!teleop.held.size && teleop.holdTimer) {
+      clearInterval(teleop.holdTimer);
+      teleop.holdTimer = null;
+    }
+  }
+
   function triggerTeleopAction(actionId) {
     const spec = teleopActions[actionId];
     if (!spec) return false;
@@ -667,6 +715,7 @@ window.WorkbenchHome = (() => {
     if (key === sc.takeover_toggle) {
       if (event.repeat || pending === "takeover") return;
       event.preventDefault();
+      clearHeldTeleop();
       triggerTakeoverToggle();
       return;
     }
@@ -689,6 +738,7 @@ window.WorkbenchHome = (() => {
     }
     if (key === sc.hold_here) {
       event.preventDefault();
+      clearHeldTeleop();
       teleop.absEdited = false;
       void sendManualCartesian({mode: "hold_here"});
       return;
@@ -696,11 +746,17 @@ window.WorkbenchHome = (() => {
     const matchedAction = Object.keys(teleopActions).find(id => sc[id] === key);
     if (matchedAction) {
       event.preventDefault();
-      const now = performance.now();
-      if (event.repeat && (teleop.busy || now - teleop.lastKeyAt < 75)) return;
-      teleop.lastKeyAt = now;
-      triggerTeleopAction(matchedAction);
+      if (!event.repeat) startHeldTeleop(matchedAction);
     }
+  }
+
+  function onKeyUp(event) {
+    if (!teleop.held.size) return;
+    const key = window.WB?.shortcuts?.normalizeEvent?.(event) || event.key.toLowerCase();
+    if (!key) return;
+    const sc = shortcutMap();
+    const matchedAction = Object.keys(teleopActions).find(id => sc[id] === key);
+    if (matchedAction) stopHeldTeleop(matchedAction);
   }
 
   function fillAbsInputs(pose) {
@@ -763,9 +819,14 @@ window.WorkbenchHome = (() => {
     el("teleop").addEventListener("click", event => {
       const tierBtn = event.target.closest("[data-tier]");
       if (tierBtn) { teleop.tier = Number(tierBtn.dataset.tier); render(); return; }
-      const actionBtn = event.target.closest("[data-taction]");
-      if (actionBtn) { triggerTeleopAction(actionBtn.dataset.taction); }
     });
+    el("teleop").addEventListener("pointerdown", event => {
+      const actionBtn = event.target.closest("[data-taction]");
+      if (actionBtn) { event.preventDefault(); startHeldTeleop(actionBtn.dataset.taction); }
+    });
+    el("teleop").addEventListener("pointerup", () => clearHeldTeleop());
+    el("teleop").addEventListener("pointercancel", () => clearHeldTeleop());
+    el("teleop").addEventListener("pointerleave", () => clearHeldTeleop());
     el("teleop-open").onclick = () => void sendManualCartesian({mode: "gripper", gripper: 1});
     el("teleop-close").onclick = () => void sendManualCartesian({mode: "gripper", gripper: 0});
     el("teleop-hold").onclick = () => { teleop.absEdited = false; void sendManualCartesian({mode: "hold_here"}); };
@@ -792,6 +853,8 @@ window.WorkbenchHome = (() => {
     };
     document.addEventListener("visibilitychange", refreshCameras);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", clearHeldTeleop);
     update(window.WB.status);
   }
 
@@ -806,8 +869,11 @@ window.WorkbenchHome = (() => {
   }
 
   function leave() {
+    clearHeldTeleop();
     document.removeEventListener("visibilitychange", refreshCameras);
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("keyup", onKeyUp);
+    window.removeEventListener("blur", clearHeldTeleop);
     for (const controller of streams.values()) controller.abort();
     streams.clear();
     clearInterval(gpuTimer);

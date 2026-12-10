@@ -223,6 +223,59 @@ class TakeoverLifecycleTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_manual_takeover_interpolates_at_50hz_and_records_at_30hz(self):
+        backend = RecordingPolicyBackend()
+        server = make_policy_http_server(backend, host="127.0.0.1", port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        temp = tempfile.TemporaryDirectory()
+        app = ConsoleApp(temp.name, run_background=False)
+        try:
+            app.command("connect", mode="mock")
+            app.command("enable")
+            sent_targets = []
+            orig_policy_target = app.control.policy_target
+
+            def spy_policy_target(target):
+                sent_targets.append((time.monotonic(), list(target)))
+                return orig_policy_target(target)
+
+            app.control.policy_target = spy_policy_target
+            app.command("vla_start", config={
+                "server_url": f"http://127.0.0.1:{server.server_port}",
+                "control_hz": 30.0,
+                "replan_interval": 15,
+                "prefetch_lead": 5,
+                "max_step_delta": 0.1,
+                "max_steps": 60,
+                "task": "Pick up the white block and place it on B2.",
+            })
+            self.assertTrue(self._wait_until(lambda: app.vla.status()["policy_steps"] >= 2))
+            app.command("vla_takeover")
+            sent_targets.clear()
+            t0 = time.monotonic()
+            # Issue a 30 mm delta move -> backend linearly interpolates over >= 0.08 s at 50 Hz
+            app.command("vla_manual_cartesian", mode="delta", dz_mm=30.0, frame="base")
+            time.sleep(0.32)
+            t1 = time.monotonic()
+            manual_recorded = app.vla.status()["manual_steps"]
+            app.command("vla_stop")
+            app.vla.drain_recordings()
+
+            elapsed = t1 - t0
+            control_hz_actual = len(sent_targets) / elapsed
+            record_hz_actual = manual_recorded / elapsed
+            # 50 Hz control loop should issue substantially more commands than 30 Hz recording
+            self.assertGreater(control_hz_actual, 38.0, f"expected ~50 Hz control, got {control_hz_actual:.1f} Hz")
+            self.assertLess(record_hz_actual, 36.0, f"expected ~30 Hz recording, got {record_hz_actual:.1f} Hz")
+            # Verify intermediate interpolated positions exist strictly between start and end
+            distinct_poses = {tuple(round(v, 4) for v in tgt[:6]) for _, tgt in sent_targets}
+            self.assertGreaterEqual(len(distinct_poses), 3, "expected smooth linearly interpolated intermediate steps")
+        finally:
+            app.close()
+            temp.cleanup()
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
