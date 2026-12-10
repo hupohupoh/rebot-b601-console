@@ -10,24 +10,26 @@ window.WorkbenchHome = (() => {
   };
   const targets = ["A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"];
   const stepTiers = [
-    { key: "1", label: "1 · 精细 2mm / 1°", mm: 2.0, deg: 1.0 },
-    { key: "2", label: "2 · 标准 5mm / 2.5°", mm: 5.0, deg: 2.5 },
-    { key: "3", label: "3 · 快速 12mm / 5°", mm: 12.0, deg: 5.0 },
+    { id: "tier_1", label: "精细 2mm / 1°", mm: 2.0, deg: 1.0 },
+    { id: "tier_2", label: "标准 5mm / 2.5°", mm: 5.0, deg: 2.5 },
+    { id: "tier_3", label: "快速 12mm / 5°", mm: 12.0, deg: 5.0 },
   ];
-  const keyBindings = {
-    w: { axis: "dx_mm", sign: 1, label: "+X 前" },
-    s: { axis: "dx_mm", sign: -1, label: "-X 后" },
-    a: { axis: "dy_mm", sign: 1, label: "+Y 左" },
-    d: { axis: "dy_mm", sign: -1, label: "-Y 右" },
-    e: { axis: "dz_mm", sign: 1, label: "+Z 上" },
-    q: { axis: "dz_mm", sign: -1, label: "-Z 下" },
-    u: { axis: "drx_deg", sign: -1, label: "-Rx 横滚" },
-    o: { axis: "drx_deg", sign: 1, label: "+Rx 横滚" },
-    i: { axis: "dry_deg", sign: 1, label: "+Ry 俯仰" },
-    k: { axis: "dry_deg", sign: -1, label: "-Ry 俯仰" },
-    j: { axis: "drz_deg", sign: 1, label: "+Rz 偏航" },
-    l: { axis: "drz_deg", sign: -1, label: "-Rz 偏航" },
+  const teleopActions = {
+    move_x_pos: { axis: "dx_mm", sign: 1, label: "+X 前" },
+    move_x_neg: { axis: "dx_mm", sign: -1, label: "-X 后" },
+    move_y_pos: { axis: "dy_mm", sign: 1, label: "+Y 左" },
+    move_y_neg: { axis: "dy_mm", sign: -1, label: "-Y 右" },
+    move_z_pos: { axis: "dz_mm", sign: 1, label: "+Z 上" },
+    move_z_neg: { axis: "dz_mm", sign: -1, label: "-Z 下" },
+    rot_rx_neg: { axis: "drx_deg", sign: -1, label: "-Rx" },
+    rot_rx_pos: { axis: "drx_deg", sign: 1, label: "+Rx" },
+    rot_ry_pos: { axis: "dry_deg", sign: 1, label: "+Ry" },
+    rot_ry_neg: { axis: "dry_deg", sign: -1, label: "-Ry" },
+    rot_rz_pos: { axis: "drz_deg", sign: 1, label: "+Rz" },
+    rot_rz_neg: { axis: "drz_deg", sign: -1, label: "-Rz" },
   };
+  const shortcutMap = () => window.WB?.shortcuts?.get?.() || {};
+  const shortcutLabel = id => window.WB?.shortcuts?.format?.(shortcutMap()[id]) || "";
   const addresses = new Map();
   const streams = new Map();
   const gpuChoices = new Map();
@@ -113,36 +115,36 @@ window.WorkbenchHome = (() => {
               <div><span>目标末端</span><code id="wh-pose-target">—</code></div>
             </div>
             <div class="wh-tier-bar" role="group" aria-label="步长档位">
-              ${stepTiers.map((t, idx) => `<button type="button" class="btn" data-tier="${idx}" aria-pressed="${idx === 1}">${t.label}</button>`).join("")}
+              ${stepTiers.map((t, idx) => `<button type="button" class="btn" data-tier="${idx}" aria-pressed="${idx === 1}"><kbd data-sc="${t.id}">${shortcutLabel(t.id)}</kbd> ${t.label}</button>`).join("")}
             </div>
             <div class="wh-keypads">
               <div class="wh-keypad">
-                <span class="wh-keypad-title">位置 XYZ (WASD + QE)</span>
+                <span class="wh-keypad-title">位置 XYZ</span>
                 <div class="wh-keygrid">
-                  <button type="button" class="btn" data-tkey="q"><kbd>Q</kbd> -Z下</button>
-                  <button type="button" class="btn" data-tkey="w"><kbd>W</kbd> +X前</button>
-                  <button type="button" class="btn" data-tkey="e"><kbd>E</kbd> +Z上</button>
-                  <button type="button" class="btn" data-tkey="a"><kbd>A</kbd> +Y左</button>
-                  <button type="button" class="btn" data-tkey="s"><kbd>S</kbd> -X后</button>
-                  <button type="button" class="btn" data-tkey="d"><kbd>D</kbd> -Y右</button>
+                  <button type="button" class="btn" data-taction="move_z_neg"><kbd data-sc="move_z_neg">${shortcutLabel("move_z_neg")}</kbd> -Z下</button>
+                  <button type="button" class="btn" data-taction="move_x_pos"><kbd data-sc="move_x_pos">${shortcutLabel("move_x_pos")}</kbd> +X前</button>
+                  <button type="button" class="btn" data-taction="move_z_pos"><kbd data-sc="move_z_pos">${shortcutLabel("move_z_pos")}</kbd> +Z上</button>
+                  <button type="button" class="btn" data-taction="move_y_pos"><kbd data-sc="move_y_pos">${shortcutLabel("move_y_pos")}</kbd> +Y左</button>
+                  <button type="button" class="btn" data-taction="move_x_neg"><kbd data-sc="move_x_neg">${shortcutLabel("move_x_neg")}</kbd> -X后</button>
+                  <button type="button" class="btn" data-taction="move_y_neg"><kbd data-sc="move_y_neg">${shortcutLabel("move_y_neg")}</kbd> -Y右</button>
                 </div>
               </div>
               <div class="wh-keypad">
-                <span class="wh-keypad-title">姿态角 Rx/Ry/Rz (UIO + JKL)</span>
+                <span class="wh-keypad-title">姿态角 Rx/Ry/Rz</span>
                 <div class="wh-keygrid">
-                  <button type="button" class="btn" data-tkey="u"><kbd>U</kbd> -Rx</button>
-                  <button type="button" class="btn" data-tkey="i"><kbd>I</kbd> +Ry</button>
-                  <button type="button" class="btn" data-tkey="o"><kbd>O</kbd> +Rx</button>
-                  <button type="button" class="btn" data-tkey="j"><kbd>J</kbd> +Rz</button>
-                  <button type="button" class="btn" data-tkey="k"><kbd>K</kbd> -Ry</button>
-                  <button type="button" class="btn" data-tkey="l"><kbd>L</kbd> -Rz</button>
+                  <button type="button" class="btn" data-taction="rot_rx_neg"><kbd data-sc="rot_rx_neg">${shortcutLabel("rot_rx_neg")}</kbd> -Rx</button>
+                  <button type="button" class="btn" data-taction="rot_ry_pos"><kbd data-sc="rot_ry_pos">${shortcutLabel("rot_ry_pos")}</kbd> +Ry</button>
+                  <button type="button" class="btn" data-taction="rot_rx_pos"><kbd data-sc="rot_rx_pos">${shortcutLabel("rot_rx_pos")}</kbd> +Rx</button>
+                  <button type="button" class="btn" data-taction="rot_rz_pos"><kbd data-sc="rot_rz_pos">${shortcutLabel("rot_rz_pos")}</kbd> +Rz</button>
+                  <button type="button" class="btn" data-taction="rot_ry_neg"><kbd data-sc="rot_ry_neg">${shortcutLabel("rot_ry_neg")}</kbd> -Ry</button>
+                  <button type="button" class="btn" data-taction="rot_rz_neg"><kbd data-sc="rot_rz_neg">${shortcutLabel("rot_rz_neg")}</kbd> -Rz</button>
                 </div>
               </div>
             </div>
             <div class="wh-teleop-gripper">
-              <button type="button" class="btn" id="wh-teleop-open"><kbd>Z</kbd> 张开夹爪</button>
-              <button type="button" class="btn" id="wh-teleop-close"><kbd>C</kbd> 闭合夹爪</button>
-              <button type="button" class="btn" id="wh-teleop-hold"><kbd>X</kbd> 原地锁定</button>
+              <button type="button" class="btn" id="wh-teleop-open"><kbd data-sc="gripper_open">${shortcutLabel("gripper_open")}</kbd> 张开夹爪</button>
+              <button type="button" class="btn" id="wh-teleop-close"><kbd data-sc="gripper_close">${shortcutLabel("gripper_close")}</kbd> 闭合夹爪</button>
+              <button type="button" class="btn" id="wh-teleop-hold"><kbd data-sc="hold_here">${shortcutLabel("hold_here")}</kbd> 原地锁定</button>
             </div>
             <details class="wh-abs-box">
               <summary>输入绝对末端坐标与角度 (mm / °)</summary>
@@ -161,12 +163,12 @@ window.WorkbenchHome = (() => {
             </details>
           </section>
           <details class="wh-keyhelp" id="wh-keyhelp">
-            <summary>接管键盘方案说明（XYZ 坐标 · Rx/Ry/Rz 角度 · 夹爪）</summary>
-            <p>模型运行中点上方<b>「手动接管」</b>即可锁定原地并用键盘纠偏；再点一次<b>「恢复模型推理」</b>继续自主执行，全程 30 Hz 连续录制并自动标记手动/推理分段。</p>
+            <summary>接管键盘方案说明（可在「设置 → 键盘快捷键」自定义）</summary>
+            <p>模型运行中按 <kbd data-sc="takeover_toggle">${shortcutLabel("takeover_toggle")}</kbd> 或点上方<b>「手动接管」</b>即可锁定原地并用键盘纠偏；再按一次恢复自主推理，全程 30 Hz 连续录制并自动标记手动/推理分段。</p>
             <ul>
-              <li><b>平移 XYZ</b>：<kbd>W</kbd>/<kbd>S</kbd> 前后(±X)，<kbd>A</kbd>/<kbd>D</kbd> 左右(±Y)，<kbd>E</kbd>/<kbd>Q</kbd> 上下(±Z)</li>
-              <li><b>旋转角度</b>：<kbd>U</kbd>/<kbd>O</kbd> 横滚(∓Rx)，<kbd>I</kbd>/<kbd>K</kbd> 俯仰(±Ry)，<kbd>J</kbd>/<kbd>L</kbd> 偏航(±Rz)</li>
-              <li><b>夹爪与档位</b>：<kbd>Z</kbd> 张开，<kbd>C</kbd> 闭合，<kbd>X</kbd> 原地锁定，<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> 切换步长档位</li>
+              <li><b>平移 XYZ</b>：<kbd data-sc="move_x_pos">${shortcutLabel("move_x_pos")}</kbd>/<kbd data-sc="move_x_neg">${shortcutLabel("move_x_neg")}</kbd> 前后(±X)，<kbd data-sc="move_y_pos">${shortcutLabel("move_y_pos")}</kbd>/<kbd data-sc="move_y_neg">${shortcutLabel("move_y_neg")}</kbd> 左右(±Y)，<kbd data-sc="move_z_pos">${shortcutLabel("move_z_pos")}</kbd>/<kbd data-sc="move_z_neg">${shortcutLabel("move_z_neg")}</kbd> 上下(±Z)</li>
+              <li><b>旋转角度</b>：<kbd data-sc="rot_rx_neg">${shortcutLabel("rot_rx_neg")}</kbd>/<kbd data-sc="rot_rx_pos">${shortcutLabel("rot_rx_pos")}</kbd> 横滚(∓Rx)，<kbd data-sc="rot_ry_pos">${shortcutLabel("rot_ry_pos")}</kbd>/<kbd data-sc="rot_ry_neg">${shortcutLabel("rot_ry_neg")}</kbd> 俯仰(±Ry)，<kbd data-sc="rot_rz_pos">${shortcutLabel("rot_rz_pos")}</kbd>/<kbd data-sc="rot_rz_neg">${shortcutLabel("rot_rz_neg")}</kbd> 偏航(±Rz)</li>
+              <li><b>夹爪与档位</b>：<kbd data-sc="gripper_open">${shortcutLabel("gripper_open")}</kbd> 张开，<kbd data-sc="gripper_close">${shortcutLabel("gripper_close")}</kbd> 闭合，<kbd data-sc="hold_here">${shortcutLabel("hold_here")}</kbd> 原地锁定，<kbd data-sc="tier_1">${shortcutLabel("tier_1")}</kbd>/<kbd data-sc="tier_2">${shortcutLabel("tier_2")}</kbd>/<kbd data-sc="tier_3">${shortcutLabel("tier_3")}</kbd> 切换步长档位</li>
             </ul>
           </details>
           <div class="wh-execution-actions"><button type="button" class="btn" id="wh-preview" disabled>单次推理</button>
@@ -449,10 +451,16 @@ window.WorkbenchHome = (() => {
       : running ? (v.phase === "connecting" ? "正在等待服务端首批动作。" : v.phase === "waiting" ? "同步等待模式：已走完本段步数，原地保持等待新动作块返回…" : "运行中：若轨迹异常可点下方「手动接管」原地修正。")
       : why || (previewingPolicy ? "正在请求模型，机械臂保持当前姿态。" : previewReady
         ? `模型返回 ${s.vla_preview.steps} 步动作。确认工作区清空后可运行。` : "先单次推理，检查模型能否从当前姿态生成动作。");
+    const takeoverKey = shortcutLabel("takeover_toggle");
+    const takeoverSuffix = takeoverKey ? ` [${takeoverKey}]` : "";
     const takeoverLabel = isResuming ? "正在恢复模型推理…"
-      : isManual ? "恢复模型推理（继续采集）"
-      : "手动接管（保持并键控末端）";
+      : isManual ? `恢复模型推理（继续采集）${takeoverSuffix}`
+      : `手动接管（保持并键控末端）${takeoverSuffix}`;
     setButton("takeover", takeoverLabel, available && canTakeover && !isResuming && pending !== "takeover");
+    for (const kbd of root.querySelectorAll("[data-sc]")) {
+      const text = shortcutLabel(kbd.dataset.sc);
+      if (kbd.textContent !== text) kbd.textContent = text;
+    }
     el("takeover").classList.toggle("is-manual", isManual);
     el("takeover").classList.toggle("is-ready", canTakeover && !isManual);
     el("teleop").hidden = !isManual;
@@ -630,8 +638,16 @@ window.WorkbenchHome = (() => {
     }
   }
 
-  function triggerTeleopKey(key) {
-    const spec = keyBindings[key];
+  function triggerTakeoverToggle() {
+    if (!current?.vla?.running || current.vla.fixed_rollout || current.vla.phase === "connecting") return;
+    const isManual = current.vla.control_mode === "manual";
+    if (isManual && current.vla.phase === "resuming") return;
+    teleop.absEdited = false;
+    void perform("takeover", () => window.WB.command(isManual ? "vla_resume" : "vla_takeover"));
+  }
+
+  function triggerTeleopAction(actionId) {
+    const spec = teleopActions[actionId];
     if (!spec) return false;
     const tier = stepTiers[teleop.tier] || stepTiers[1];
     const stepVal = spec.axis.endsWith("_mm") ? tier.mm * spec.sign : tier.deg * spec.sign;
@@ -641,39 +657,49 @@ window.WorkbenchHome = (() => {
   }
 
   function onKeyDown(event) {
-    if (!root || !current?.vla?.running || current?.vla?.control_mode !== "manual") return;
+    if (!root || !current?.vla?.running) return;
     if (event.ctrlKey || event.altKey || event.metaKey) return;
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
-    const key = event.key.toLowerCase();
-    if (key === "1" || key === "2" || key === "3") {
+    const key = window.WB?.shortcuts?.normalizeEvent?.(event) || event.key.toLowerCase();
+    if (!key) return;
+    const sc = shortcutMap();
+    if (key === sc.takeover_toggle) {
+      if (event.repeat || pending === "takeover") return;
       event.preventDefault();
-      teleop.tier = Number(key) - 1;
+      triggerTakeoverToggle();
+      return;
+    }
+    if (current.vla.control_mode !== "manual") return;
+    if (key === sc.tier_1 || key === sc.tier_2 || key === sc.tier_3) {
+      event.preventDefault();
+      teleop.tier = key === sc.tier_1 ? 0 : key === sc.tier_2 ? 1 : 2;
       render();
       return;
     }
-    if (key === "z" || key === "[") {
+    if (key === sc.gripper_open) {
       event.preventDefault();
       void sendManualCartesian({mode: "gripper", gripper: 1});
       return;
     }
-    if (key === "c" || key === "]") {
+    if (key === sc.gripper_close) {
       event.preventDefault();
       void sendManualCartesian({mode: "gripper", gripper: 0});
       return;
     }
-    if (key === "x" || key === "backspace") {
+    if (key === sc.hold_here) {
       event.preventDefault();
       teleop.absEdited = false;
       void sendManualCartesian({mode: "hold_here"});
       return;
     }
-    if (Object.hasOwn(keyBindings, key)) {
+    const matchedAction = Object.keys(teleopActions).find(id => sc[id] === key);
+    if (matchedAction) {
       event.preventDefault();
       const now = performance.now();
       if (event.repeat && (teleop.busy || now - teleop.lastKeyAt < 75)) return;
       teleop.lastKeyAt = now;
-      triggerTeleopKey(key);
+      triggerTeleopAction(matchedAction);
     }
   }
 
@@ -731,19 +757,14 @@ window.WorkbenchHome = (() => {
     el("preview").onclick = () => void perform("preview", () => window.WB.command("vla_preview",
       {config:config(), require_probe:true, require_connection:true}));
     el("clear").onclick = () => void perform("clear", () => window.WB.command("clear_error"));
-    el("takeover").onclick = () => {
-      if (!current?.vla?.running || current.vla.fixed_rollout) return;
-      const isManual = current.vla.control_mode === "manual";
-      teleop.absEdited = false;
-      void perform("takeover", () => window.WB.command(isManual ? "vla_resume" : "vla_takeover"));
-    };
+    el("takeover").onclick = () => triggerTakeoverToggle();
     el("frame-base").onclick = () => { teleop.frame = "base"; render(); };
     el("frame-tool").onclick = () => { teleop.frame = "tool"; render(); };
     el("teleop").addEventListener("click", event => {
       const tierBtn = event.target.closest("[data-tier]");
       if (tierBtn) { teleop.tier = Number(tierBtn.dataset.tier); render(); return; }
-      const keyBtn = event.target.closest("[data-tkey]");
-      if (keyBtn) { triggerTeleopKey(keyBtn.dataset.tkey); }
+      const actionBtn = event.target.closest("[data-taction]");
+      if (actionBtn) { triggerTeleopAction(actionBtn.dataset.taction); }
     });
     el("teleop-open").onclick = () => void sendManualCartesian({mode: "gripper", gripper: 1});
     el("teleop-close").onclick = () => void sendManualCartesian({mode: "gripper", gripper: 0});

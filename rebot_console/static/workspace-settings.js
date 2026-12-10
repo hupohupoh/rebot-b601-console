@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const tabs = { service: '推理服务', policy: '执行参数', devices: '相机与机械臂' };
+  const tabs = { service: '推理服务', policy: '执行参数', devices: '相机与机械臂', shortcuts: '键盘快捷键' };
   const transportPresets = [
     { id: 'b601_jpeg_448', label: 'b601_jpeg + 448×252（推荐 · 低延迟）', protocol: 'b601_jpeg', width: 448, height: 252 },
     { id: 'b601_jpeg_720', label: 'b601_jpeg + 1280×720（二进制原画）', protocol: 'b601_jpeg', width: 1280, height: 720 },
@@ -67,7 +67,9 @@
   let devices = null;
   let scanError = '';
   let scanRequest = null;
+  let capturingShortcut = null;
   const drafts = new Map();
+  const shortcutDrafts = new Map();
   const notices = new Map();
   const field = key => root?.querySelector(`[name="${key}"]`);
   const area = key => root?.querySelector(`[data-area="${key}"]`);
@@ -108,6 +110,50 @@
       ${title === '关节控制' ? '<p class="settings-hint">下次运行生效。各轴取设置值和该轴原有上限中的较小值。</p>' : ''}
       <div class="settings-grid">${title === '图像输入' ? transportPresetMarkup() : ''}${fields.map(fieldMarkup).join('')}</div></section>`).join('');
     return `<form class="panel settings-card" data-group="${group}">${blocks}${footer(group, saveLabel, group === 'service')}</form>`;
+  }
+
+  function shortcutsPane() {
+    const sc = window.WB.shortcuts;
+    const blocks = sc.groups.map(([title, items], idx) => `<section class="settings-block"><h2>${title}</h2>
+      ${idx === 0 ? '<p class="settings-hint">点击任意按键按钮后按下新键即可修改（按 Esc 取消；焦点在输入框时不触发）。手动接管快捷键在模型推理运行中随时可用。</p>' : ''}
+      <div class="settings-grid">${items.map(([id, label]) => `
+        <div class="settings-field shortcut-field">
+          <label for="ws-sc-${id}">${label}</label>
+          <button type="button" class="btn shortcut-key-btn" id="ws-sc-${id}" data-shortcut-id="${id}"></button>
+        </div>`).join('')}</div></section>`).join('');
+    return `<form class="panel settings-card" data-group="shortcuts">${blocks}
+      <div class="settings-footer"><span class="settings-note" data-note="shortcuts" role="status"></span>
+        <div class="settings-actions">
+          <button class="btn" type="button" data-do="resetShortcutsDefault">恢复默认</button>
+          <button class="btn" type="button" data-do="resetShortcuts" hidden>撤销修改</button>
+          <button class="btn primary" type="submit">保存快捷键</button>
+        </div>
+      </div></form>`;
+  }
+
+  function updateShortcutsForm() {
+    const target = form('shortcuts');
+    if (!target) return;
+    const sc = window.WB.shortcuts;
+    const saved = sc.get();
+    const dirty = shortcutDrafts.size > 0;
+    for (const btn of target.querySelectorAll('[data-shortcut-id]')) {
+      const id = btn.dataset.shortcutId;
+      const isCapturing = capturingShortcut === id;
+      const key = shortcutDrafts.has(id) ? shortcutDrafts.get(id) : saved[id];
+      btn.classList.toggle('is-capturing', isCapturing);
+      btn.classList.toggle('is-modified', shortcutDrafts.has(id));
+      btn.textContent = isCapturing ? '请按下新按键… (Esc 取消)' : sc.format(key);
+    }
+    const resetBtn = target.querySelector('[data-do="resetShortcuts"]');
+    resetBtn.hidden = !dirty;
+    target.querySelector('[type="submit"]').disabled = !dirty;
+    const note = target.querySelector('[data-note="shortcuts"]');
+    const result = notices.get('shortcuts');
+    note.textContent = capturingShortcut
+      ? '正在录制按键：直接按下想要绑定的键盘按键，或按 Esc 取消。'
+      : (result?.text || (dirty ? '有未保存的快捷键修改' : '修改保存在当前浏览器，立即生效。'));
+    note.classList.toggle('settings-error', !capturingShortcut && Boolean(result?.error));
   }
 
   function devicePane() {
@@ -329,13 +375,17 @@
       const button = root.querySelector(`[data-tab="${id}"]`);
       button.setAttribute('aria-pressed', String(selected));
       button.classList.toggle('selected', selected);
-      button.classList.toggle('unsaved', (id === 'devices' ? ['cameras','gripper','exposure'] : [id]).some(isDirty));
+      button.classList.toggle('unsaved', id === 'shortcuts'
+        ? shortcutDrafts.size > 0
+        : (id === 'devices' ? ['cameras','gripper','exposure'] : [id]).some(isDirty));
       root.querySelector(`[data-pane="${id}"]`).hidden = !selected;
     }
     if (active === 'devices') {
       updateCameraChoices();
       renderDiagnostics();
       ['cameras', 'exposure', 'gripper'].forEach(updateForm);
+    } else if (active === 'shortcuts') {
+      updateShortcutsForm();
     } else {
       updateForm(active);
     }
@@ -411,6 +461,16 @@
   }
 
   function save(group) {
+    if (group === 'shortcuts') {
+      if (!shortcutDrafts.size) return;
+      capturingShortcut = null;
+      const nextMap = {...window.WB.shortcuts.get(), ...Object.fromEntries(shortcutDrafts)};
+      window.WB.shortcuts.save(nextMap);
+      shortcutDrafts.clear();
+      message('shortcuts', '快捷键已保存并立即生效');
+      redraw();
+      return;
+    }
     if (lockReason(group) || pending || !isDirty(group) || !validate(group)) return;
     if (group === 'cameras') {
       const cameras = Object.fromEntries(groupFields(group).filter(i => i.value).map(i => [i.name, i.value]));
@@ -454,10 +514,50 @@
     redraw();
   }
 
+  function handleShortcutKeyDown(event) {
+    if (!capturingShortcut || active !== 'shortcuts') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      capturingShortcut = null;
+      redraw();
+      return;
+    }
+    const sc = window.WB.shortcuts;
+    const key = sc.normalizeEvent(event);
+    if (!key) {
+      message('shortcuts', '不支持绑定修饰键（Ctrl/Alt/Shift/Meta）或保留键，请按其他按键。', true);
+      redraw();
+      return;
+    }
+    const saved = sc.get();
+    const effective = {...saved, ...Object.fromEntries(shortcutDrafts)};
+    const conflictId = Object.keys(effective).find(id => id !== capturingShortcut && effective[id] === key);
+    if (conflictId) {
+      const conflictLabel = sc.groups.flatMap(([, items]) => items).find(([id]) => id === conflictId)?.[1] || conflictId;
+      message('shortcuts', `按键 ${sc.format(key)} 已被「${conflictLabel}」占用，请换一个按键。`, true);
+      capturingShortcut = null;
+      redraw();
+      return;
+    }
+    if (key === saved[capturingShortcut]) shortcutDrafts.delete(capturingShortcut);
+    else shortcutDrafts.set(capturingShortcut, key);
+    notices.delete('shortcuts');
+    capturingShortcut = null;
+    redraw();
+  }
+
   function handleClick(event) {
     const button = event.target.closest('button');
     if (!button || button.disabled) return;
+    if (button.dataset.shortcutId) {
+      capturingShortcut = capturingShortcut === button.dataset.shortcutId ? null : button.dataset.shortcutId;
+      notices.delete('shortcuts');
+      redraw();
+      return;
+    }
     if (button.dataset.tab) {
+      capturingShortcut = null;
       if (active === 'devices' && button.dataset.tab !== 'devices') area('images').replaceChildren();
       active = button.dataset.tab;
       redraw();
@@ -466,6 +566,19 @@
     }
     const group = button.closest('form')?.dataset.group;
     switch (button.dataset.do) {
+      case 'resetShortcuts':
+        capturingShortcut = null;
+        shortcutDrafts.clear();
+        notices.delete('shortcuts');
+        redraw();
+        break;
+      case 'resetShortcutsDefault':
+        capturingShortcut = null;
+        shortcutDrafts.clear();
+        window.WB.shortcuts.reset();
+        message('shortcuts', '已恢复默认快捷键');
+        redraw();
+        break;
       case 'reset':
         for (const input of groupFields(group)) { drafts.delete(input.name); input.setCustomValidity(''); }
         notices.delete(group);
@@ -504,13 +617,15 @@
       root.innerHTML = `<div class="settings-shell"><div class="settings-tabs" role="group" aria-label="设置分组">${Object.entries(tabs).map(([key,title]) => `<button type="button" data-tab="${key}">${title}</button>`).join('')}</div>
         <div class="settings-pane" data-pane="service">${schemaForm('service', '保存服务设置')}</div>
         <div class="settings-pane" data-pane="policy" hidden>${schemaForm('policy', '保存执行参数')}</div>
-        <div class="settings-pane" data-pane="devices" hidden>${devicePane()}</div></div>`;
+        <div class="settings-pane" data-pane="devices" hidden>${devicePane()}</div>
+        <div class="settings-pane" data-pane="shortcuts" hidden>${shortcutsPane()}</div></div>`;
       // Submit validation includes constraints between related fields.
       root.querySelectorAll('form').forEach(target => {target.noValidate = true;});
       root.addEventListener('input', handleEdit);
       root.addEventListener('change', handleEdit);
       root.addEventListener('submit', handleSubmit);
       root.addEventListener('click', handleClick);
+      window.addEventListener('keydown', handleShortcutKeyDown, true);
       redraw();
       if (active === 'devices') void scanDevices();
     },
@@ -526,6 +641,8 @@
       root.removeEventListener('change', handleEdit);
       root.removeEventListener('submit', handleSubmit);
       root.removeEventListener('click', handleClick);
+      window.removeEventListener('keydown', handleShortcutKeyDown, true);
+      capturingShortcut = null;
       root = null;
       scanRequest?.abort();
       scanRequest = null;
