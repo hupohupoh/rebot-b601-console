@@ -172,6 +172,10 @@ window.WorkbenchReplay = (() => {
         badge.textContent = "手动接管";
         badge.dataset.source = "manual";
         badge.hidden = false;
+      } else if (frame.control_source === "policy_wait") {
+        badge.textContent = "同步等待";
+        badge.dataset.source = "policy_wait";
+        badge.hidden = false;
       } else if (frame.control_source === "policy") {
         badge.textContent = "模型推理";
         badge.dataset.source = "policy";
@@ -235,7 +239,7 @@ window.WorkbenchReplay = (() => {
         if (id !== loadId || signal.aborted) return;
         const segHost = element("segments");
         const segs = Array.isArray(entry.mode_segments) ? entry.mode_segments : [];
-        if (segs.length > 1 || entry.manual_frame_count > 0) {
+        if (segs.length > 1 || entry.manual_frame_count > 0 || entry.wait_frame_count > 0) {
           segHost.replaceChildren();
           const titleSpan = document.createElement("span");
           titleSpan.className = "rp-seg-label muted";
@@ -246,7 +250,7 @@ window.WorkbenchReplay = (() => {
             btn.type = "button";
             btn.className = "btn rp-seg-pill";
             btn.dataset.source = seg.source;
-            const name = seg.source === "manual" ? "手动接管" : "模型推理";
+            const name = seg.source === "manual" ? "手动接管" : seg.source === "policy_wait" ? "同步等待" : "模型推理";
             btn.textContent = `${name} · 步 ${seg.start_step}–${seg.end_step} (${seg.start_time.toFixed(1)}–${seg.end_time.toFixed(1)}s)`;
             btn.onclick = () => {
               pause();

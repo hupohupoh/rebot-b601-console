@@ -439,14 +439,14 @@ window.WorkbenchHome = (() => {
     const phase = !available ? "未知"
       : isResuming ? "恢复推理中"
       : isManual ? "手动接管中"
-      : running ? (v.phase === "connecting" ? "等待首帧" : "执行中")
+      : running ? (v.phase === "connecting" ? "等待首帧" : v.phase === "waiting" ? "同步等待新块" : "执行中")
       : previewingPolicy ? "试算中" : previewReady && !why ? "可运行"
       : v.phase === "error" ? "上次执行中断" : v.phase === "completed" ? "上次已完成"
       : v.phase === "holding" ? "上次已停止" : !why ? "可试算" : "待准备";
-    indicator("phase", phase, !available ? "" : v.phase === "error" ? "bad" : (isManual || isResuming) ? "wait" : running || !why ? "good" : "");
+    indicator("phase", phase, !available ? "" : v.phase === "error" ? "bad" : (isManual || isResuming || v.phase === "waiting") ? "wait" : running || !why ? "good" : "");
     el("reason").textContent = isResuming ? "正在从当前姿态请求新模型动作块，30 Hz 保持采集中…"
       : isManual ? "已锁定原地并切入手动接管（30 Hz 采集中），用键盘或下方按钮调整末端至正轨。"
-      : running ? (v.phase === "connecting" ? "正在等待服务端首批动作。" : "运行中：若轨迹异常可点下方「手动接管」原地修正。")
+      : running ? (v.phase === "connecting" ? "正在等待服务端首批动作。" : v.phase === "waiting" ? "同步等待模式：已走完本段步数，原地保持等待新动作块返回…" : "运行中：若轨迹异常可点下方「手动接管」原地修正。")
       : why || (previewingPolicy ? "正在请求模型，机械臂保持当前姿态。" : previewReady
         ? `模型返回 ${s.vla_preview.steps} 步动作。确认工作区清空后可运行。` : "先单次推理，检查模型能否从当前姿态生成动作。");
     const takeoverLabel = isResuming ? "正在恢复模型推理…"

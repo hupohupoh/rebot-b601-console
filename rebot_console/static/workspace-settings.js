@@ -28,6 +28,7 @@
         ['max_steps', '单次步数上限', 1, 10000, 1, '步'],
         ['replan_interval', '重规划间隔', 1, 50, 1, '步'],
         ['prefetch_lead', '提前请求', 0, 49, 1, '步'],
+        ['sync_wait_mode', '同步等待模式', [['false', '关闭 · 异步流畅预取（默认）'], ['true', '开启 · 走完重规划步数后原地等新块']]],
       ]],
       ['关节控制', [
         ['policy_kp_scale', 'KP 倍率', 0.5, 20, 'any', '×'],
@@ -419,7 +420,7 @@
     const config = {};
     for (const input of groupFields(group)) {
       if (group !== 'gripper' && !drafts.has(input.name)) continue;
-      config[input.name] = input.name === 'policy_velocity_enabled' ? input.value === 'true'
+      config[input.name] = (input.name === 'policy_velocity_enabled' || input.name === 'sync_wait_mode') ? input.value === 'true'
         : input.type === 'number' ? Number(input.value) : input.value.trim();
     }
     return send(group, group === 'gripper' ? 'gripper_config' : 'vla_configure', {config}, '已保存', true);

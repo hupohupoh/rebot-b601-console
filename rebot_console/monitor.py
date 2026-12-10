@@ -194,7 +194,8 @@ class MonitorRecordings:
                          mode_segments=info.get("mode_segments", []),
                          mode_transitions=info.get("mode_transitions", []),
                          manual_frame_count=info.get("manual_frame_count", 0),
-                         policy_frame_count=info.get("policy_frame_count", 0))
+                         policy_frame_count=info.get("policy_frame_count", 0),
+                         wait_frame_count=info.get("wait_frame_count", 0))
         return entry, directory, log
 
     def list(self):

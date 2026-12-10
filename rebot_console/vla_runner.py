@@ -660,6 +660,7 @@ class VLARunner:
         replan_interval = int(cfg["replan_interval"])
         prefetch_lead = int(cfg["prefetch_lead"])
         blend_steps = int(cfg.get("chunk_blend_steps", 8))
+        sync_wait_mode = bool(cfg.get("sync_wait_mode", False)) and not fixed
         stale_timeout = float(cfg["stale_timeout_s"])
         camera_grace = float(cfg["camera_stale_grace_s"])
         camera_lost_hold = float(cfg["camera_lost_hold_s"])
@@ -836,15 +837,19 @@ class VLARunner:
                         raw_new_chunk = prefetched["result"]["actions"]
                         old_tail = chunk[chunk_cursor:]
                         prediction_id = prefetched["prediction_id"]
-                        elapsed_steps = max(0, step - int(prefetched.get("obs_step", step)))
-                        new_cursor = min(len(raw_new_chunk) - 1, elapsed_steps)
                         rt_ms = prefetched["result"].get("roundtrip_ms")
                         if rt_ms is not None:
                             measured_delay = max(1, round(float(rt_ms) / 1000.0 * cfg["control_hz"]))
                             est_delay_steps = max(1, min(max(1, len(raw_new_chunk) - 1), round(0.5 * est_delay_steps + 0.5 * measured_delay)))
-                        chunk = blend_chunk_transition(
-                            raw_new_chunk, new_cursor, old_tail, blend_steps, fallback_target=prev_target
-                        )
+                        if sync_wait_mode:
+                            new_cursor = 0
+                            chunk = [list(row) for row in raw_new_chunk]
+                        else:
+                            elapsed_steps = max(0, step - int(prefetched.get("obs_step", step)))
+                            new_cursor = min(len(raw_new_chunk) - 1, elapsed_steps)
+                            chunk = blend_chunk_transition(
+                                raw_new_chunk, new_cursor, old_tail, blend_steps, fallback_target=prev_target
+                            )
                         chunk_cursor = new_cursor
                         chunk_exec_steps = 0
                         chunk_prefetch_sent = False
@@ -852,6 +857,7 @@ class VLARunner:
                         chunk_exhausted_at = None
                         consecutive_failures = 0
                         with self.lock:
+                            self._state["phase"] = "running"
                             self._state["chunks_fetched"] += 1
                             self._state["chunk_size"] = len(chunk)
                             self._state["consecutive_failures"] = 0
@@ -876,27 +882,64 @@ class VLARunner:
                         self._state["camera_drops"] += 1
                         self._state["warning"] = cam_warning
 
-                trigger_exec = max(0, replan_interval - prefetch_lead)
-                lead_budget = max(prefetch_lead, est_delay_steps + max(2, blend_steps + 4))
-                buffer_low = (chunk_exec_steps >= 1 and len(chunk) > lead_budget
-                              and chunk_cursor >= len(chunk) - lead_budget)
-                if not fixed and cams_ok and not chunk_prefetch_sent and (chunk_exec_steps >= trigger_exec or buffer_low):
-                    left_over = [list(row) for row in chunk[chunk_cursor:]] if cfg.get("rtc_enabled", True) else None
-                    exec_horizon = (
-                        min(len(left_over), est_delay_steps + max(6, blend_steps))
-                        if left_over
-                        else None
-                    )
-                    with self.lock:
-                        if stop_event.is_set():
-                            return
-                        if self._start_prefetch(
-                            cfg, joints, front_b, wrist_b, step,
-                            prev_chunk_left_over=left_over,
-                            inference_delay=est_delay_steps,
-                            execution_horizon=exec_horizon,
-                        ):
-                            chunk_prefetch_sent = True
+                if sync_wait_mode:
+                    if chunk_exec_steps >= replan_interval or chunk_cursor >= len(chunk):
+                        if cams_ok and not chunk_prefetch_sent:
+                            with self.lock:
+                                if stop_event.is_set():
+                                    return
+                                if self._start_prefetch(
+                                    cfg, joints, front_b, wrist_b, step,
+                                    prev_chunk_left_over=None,
+                                ):
+                                    chunk_prefetch_sent = True
+                        with self.lock:
+                            if stop_event.is_set():
+                                return
+                            command_timestamp = time.monotonic()
+                            control.policy_target(prev_target)
+                            step += 1
+                            if self._recording:
+                                self._recording.append(
+                                    step, joints, prev_target, front_b, wrist_b,
+                                    snap.get("motor_gripper_rad"),
+                                    feedback_timestamp=snap.get("sample_timestamp"),
+                                    command_timestamp=command_timestamp,
+                                    control_source="policy_wait",
+                                )
+                            self._state["step"] = step
+                            self._state["phase"] = "waiting"
+                            if not cams_ok:
+                                self._state["warning"] = "相机短暂丢帧，已原地保持并等待恢复"
+                        deadline += period
+                        delay = deadline - self.clock()
+                        if delay > 0:
+                            stop_event.wait(delay)
+                        elif delay < -0.1:
+                            deadline = self.clock()
+                        continue
+                else:
+                    trigger_exec = max(0, replan_interval - prefetch_lead)
+                    lead_budget = max(prefetch_lead, est_delay_steps + max(2, blend_steps + 4))
+                    buffer_low = (chunk_exec_steps >= 1 and len(chunk) > lead_budget
+                                  and chunk_cursor >= len(chunk) - lead_budget)
+                    if not fixed and cams_ok and not chunk_prefetch_sent and (chunk_exec_steps >= trigger_exec or buffer_low):
+                        left_over = [list(row) for row in chunk[chunk_cursor:]] if cfg.get("rtc_enabled", True) else None
+                        exec_horizon = (
+                            min(len(left_over), est_delay_steps + max(6, blend_steps))
+                            if left_over
+                            else None
+                        )
+                        with self.lock:
+                            if stop_event.is_set():
+                                return
+                            if self._start_prefetch(
+                                cfg, joints, front_b, wrist_b, step,
+                                prev_chunk_left_over=left_over,
+                                inference_delay=est_delay_steps,
+                                execution_horizon=exec_horizon,
+                            ):
+                                chunk_prefetch_sent = True
 
                 if chunk_cursor >= len(chunk) and chunk_exhausted_at is None:
                     chunk_exhausted_at = now

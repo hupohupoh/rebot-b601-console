@@ -154,6 +154,75 @@ class TakeoverLifecycleTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_sync_wait_mode_holds_and_tags_wait_frames(self):
+        class SlowSecondChunkBackend(MockPolicyBackend):
+            def __init__(self):
+                super().__init__(chunk_size=20)
+                self.calls = []
+
+            def predict(self, obs):
+                idx = len(self.calls)
+                self.calls.append({"reset": bool(obs.get("reset", False)), "has_leftover": obs.get("prev_chunk_left_over") is not None})
+                if idx == 1:
+                    time.sleep(0.35)
+                base = np.asarray(obs["state"], dtype=np.float32)
+                chunk = np.tile(base[None, :], (20, 1))
+                for k in range(20):
+                    chunk[k, 0] = min(0.5, base[0] + 0.002 * (k + 1))
+                    chunk[k, 6] = 1.0
+                return chunk
+
+        backend = SlowSecondChunkBackend()
+        server = make_policy_http_server(backend, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        temp = tempfile.TemporaryDirectory()
+        app = ConsoleApp(temp.name, run_background=False)
+        try:
+            app.command("connect", mode="mock")
+            app.command("enable")
+            app.command("vla_start", config={
+                "server_url": f"http://127.0.0.1:{port}",
+                "protocol": "json_b64",
+                "model_name": "pi05_sync_test",
+                "task": "Pick up the white block and place it on B2.",
+                "control_hz": 30.0,
+                "replan_interval": 4,
+                "prefetch_lead": 2,
+                "sync_wait_mode": True,
+                "stale_timeout_s": 0.2,
+                "request_timeout_s": 3.0,
+                "max_steps": 8,
+                "max_step_delta": 0.1,
+                "max_initial_jump": 0.5,
+            })
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and app.vla.status()["running"]:
+                time.sleep(0.03)
+            app.vla.drain_recordings()
+            vla_end = app.vla.status()
+            self.assertEqual(vla_end["phase"], "completed", vla_end["error"])
+            self.assertEqual(vla_end["policy_steps"], 8)
+            self.assertEqual(len(backend.calls), 2)
+            self.assertFalse(backend.calls[1]["has_leftover"])
+
+            rec_id = vla_end["recording_id"]
+            rec_dir = Path(temp.name) / "vla_recordings" / rec_id
+            rec_info = json.loads((rec_dir / "recording.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec_info["policy_frame_count"], 8)
+            self.assertGreater(rec_info["wait_frame_count"], 0)
+            self.assertEqual([s["source"] for s in rec_info["mode_segments"]], ["policy", "policy_wait", "policy"])
+
+            preds = [json.loads(line) for line in (rec_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(preds), 2)
+            self.assertIsNotNone(preds[0].get("roundtrip_ms"))
+            self.assertIsNotNone(preds[0].get("inference_ms"))
+        finally:
+            app.close()
+            temp.cleanup()
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

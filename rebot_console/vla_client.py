@@ -51,6 +51,7 @@ DEFAULT_VLA_CONFIG = {
     "home_pose": list(DEFAULT_HOME_POSE),
     "rtc_enabled": True,
     "chunk_blend_steps": 8,
+    "sync_wait_mode": False,
 }
 
 
@@ -145,6 +146,9 @@ def validate_vla_config(config):
     rtc_enabled = merged["rtc_enabled"]
     if type(rtc_enabled) is not bool:
         raise ControlError("rtc_enabled 必须为布尔值")
+    sync_wait_mode = merged["sync_wait_mode"]
+    if type(sync_wait_mode) is not bool:
+        raise ControlError("sync_wait_mode 必须为布尔值")
     chunk_blend_steps = _bounded_int(merged["chunk_blend_steps"], "chunk_blend_steps", 0, 25)
     return {
         "server_url": server_url,
@@ -178,6 +182,7 @@ def validate_vla_config(config):
         "home_pose": home_pose,
         "rtc_enabled": rtc_enabled,
         "chunk_blend_steps": chunk_blend_steps,
+        "sync_wait_mode": sync_wait_mode,
     }
 
 

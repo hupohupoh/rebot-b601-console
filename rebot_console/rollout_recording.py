@@ -100,8 +100,15 @@ class RolloutRecording:
     def end_prediction(self, prediction, result, error):
         with self.lock:
             if not self.error:
-                row = dict(prediction, returned_time=time.monotonic() - self.origin,
-                           actions=result["actions"] if result is not None else None, error=error)
+                inf_s = result.get("inference_s") if isinstance(result, dict) else None
+                row = dict(
+                    prediction,
+                    returned_time=time.monotonic() - self.origin,
+                    actions=result["actions"] if result is not None else None,
+                    roundtrip_ms=result.get("roundtrip_ms") if isinstance(result, dict) else None,
+                    inference_ms=round(float(inf_s) * 1000.0, 1) if inf_s is not None else None,
+                    error=error,
+                )
                 self.queue.put((row, None))
             self.pending_predictions -= 1
             if self.finished is not None and not self.pending_predictions:
@@ -116,7 +123,7 @@ class RolloutRecording:
 
     def _write(self):
         count, missing, prediction_count, native_cycle_count, duration = 0, 0, 0, 0, 0.0
-        policy_frame_count, manual_frame_count = 0, 0
+        policy_frame_count, manual_frame_count, wait_frame_count = 0, 0, 0
         mode_segments, mode_transitions = [], []
         phase, reason = "error", None
         try:
@@ -150,9 +157,12 @@ class RolloutRecording:
                     row["images"] = images
                     missing += len(images) < 2
                     if row.get("command") is not None:
-                        src = "manual" if row.get("control_source") == "manual" else "policy"
+                        raw_src = row.get("control_source")
+                        src = raw_src if raw_src in ("manual", "policy_wait") else "policy"
                         if src == "manual":
                             manual_frame_count += 1
+                        elif src == "policy_wait":
+                            wait_frame_count += 1
                         else:
                             policy_frame_count += 1
                         stamp = round(float(row["time"]), 4)
@@ -186,6 +196,7 @@ class RolloutRecording:
                         missing_images=missing, prediction_count=prediction_count,
                         native_cycle_count=native_cycle_count, duration=duration,
                         policy_frame_count=policy_frame_count, manual_frame_count=manual_frame_count,
+                        wait_frame_count=wait_frame_count,
                         mode_segments=mode_segments, mode_transitions=mode_transitions)
             marker = self.directory / "recording.tmp"
             marker.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
