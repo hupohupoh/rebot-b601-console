@@ -2,6 +2,11 @@
   'use strict';
 
   const tabs = { service: '推理服务', policy: '执行参数', devices: '相机与机械臂' };
+  const transportPresets = [
+    { id: 'b601_jpeg_448', label: 'b601_jpeg + 448×252（推荐 · 低延迟）', protocol: 'b601_jpeg', width: 448, height: 252 },
+    { id: 'b601_jpeg_720', label: 'b601_jpeg + 1280×720（二进制原画）', protocol: 'b601_jpeg', width: 1280, height: 720 },
+    { id: 'json_b64_720', label: 'json_b64 + 1280×720（JSON 原画）', protocol: 'json_b64', width: 1280, height: 720 },
+  ];
   const schemas = {
     service: [
       ['服务连接', [
@@ -88,11 +93,19 @@
       <button class="btn primary" type="submit">${title}</button></div></div>`;
   }
 
+  function transportPresetMarkup() {
+    const opts = [
+      ...transportPresets.map(p => `<option value="${p.id}">${p.label}</option>`),
+      '<option value="custom">自定义（使用下方参数）</option>',
+    ].join('');
+    return `<div class="settings-field"><label for="ws-transport-preset">协议与分辨率快捷方案</label><div class="settings-control"><select id="ws-transport-preset" data-preset="transport">${opts}</select></div></div>`;
+  }
+
   function schemaForm(group, saveLabel) {
     const blocks = schemas[group].map(([title, fields]) => `<section class="settings-block"><h2>${title}</h2>
       ${group === 'gripper' ? '<p class="settings-hint">开度 0 为全闭（0°），1 为全开（−325°）。夹持力矩上限为 2 N·m。</p>' : ''}
       ${title === '关节控制' ? '<p class="settings-hint">下次运行生效。各轴取设置值和该轴原有上限中的较小值。</p>' : ''}
-      <div class="settings-grid">${fields.map(fieldMarkup).join('')}</div></section>`).join('');
+      <div class="settings-grid">${title === '图像输入' ? transportPresetMarkup() : ''}${fields.map(fieldMarkup).join('')}</div></section>`).join('');
     return `<form class="panel settings-card" data-group="${group}">${blocks}${footer(group, saveLabel, group === 'service')}</form>`;
   }
 
@@ -194,6 +207,15 @@
     note.textContent = reason || result?.text || (dirty ? '有未保存的修改' : '');
     note.classList.toggle('settings-error', !reason && Boolean(result?.error));
     if (group === 'service') {
+      const presetEl = target.querySelector('[data-preset="transport"]');
+      if (presetEl) {
+        presetEl.disabled = Boolean(reason || pending);
+        const curProto = drafts.has('protocol') ? drafts.get('protocol') : String(rawValue('service', 'protocol'));
+        const curW = Number(drafts.has('image_width') ? drafts.get('image_width') : rawValue('service', 'image_width'));
+        const curH = Number(drafts.has('image_height') ? drafts.get('image_height') : rawValue('service', 'image_height'));
+        const matched = transportPresets.find(p => p.protocol === curProto && p.width === curW && p.height === curH);
+        presetEl.value = matched ? matched.id : 'custom';
+      }
       const connected = hasServerConnection();
       const connect = target.querySelector('[data-do="connectServer"]');
       const probe = target.querySelector('[data-do="probe"]');
@@ -404,6 +426,24 @@
   }
 
   function recordEdit(input) {
+    if (input?.dataset?.preset === 'transport') {
+      const chosen = transportPresets.find(p => p.id === input.value);
+      if (!chosen) return;
+      const updates = {
+        protocol: chosen.protocol,
+        image_width: String(chosen.width),
+        image_height: String(chosen.height),
+      };
+      for (const [key, val] of Object.entries(updates)) {
+        const ctrl = field(key);
+        if (ctrl) ctrl.setCustomValidity('');
+        if (val === String(rawValue('service', key))) drafts.delete(key);
+        else drafts.set(key, val);
+      }
+      notices.delete('service');
+      redraw();
+      return;
+    }
     const group = input.closest('form')?.dataset.group;
     if (!group || !input.name) return;
     groupFields(group).forEach(i => i.setCustomValidity(''));
