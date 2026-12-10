@@ -52,13 +52,14 @@ class RolloutRecording:
 
     def append(self, step, joints, command, front, wrist, motor_gripper_rad=None, *,
                prediction_id=None, action_index=None, feedback_timestamp=None, command_timestamp=None,
-               reference_action=None, raw_action=None):
+               reference_action=None, raw_action=None, control_source="policy", ee_target_pose=None):
         if self.error:
             return
         # Bound retained image bytes when storage lags. Every target is still logged.
         if self.queue.qsize() >= MAX_QUEUED_IMAGE_PAIRS:
             front = wrist = None
         row = {"time": time.monotonic() - self.origin, "step": step,
+               "control_source": control_source,
                "joints": list(joints), "command": list(command) if command is not None else None}
         if type(motor_gripper_rad) in (float, int) and math.isfinite(motor_gripper_rad):
             row["motor_gripper_rad"] = motor_gripper_rad
@@ -66,6 +67,8 @@ class RolloutRecording:
             row["reference_action"] = list(reference_action)
         if raw_action is not None:
             row["raw_action"] = list(raw_action)
+        if ee_target_pose is not None:
+            row["ee_target_pose"] = dict(ee_target_pose)
         if prediction_id is not None:
             row.update(prediction_id=prediction_id, action_index=action_index)
         if type(feedback_timestamp) in (int, float) and math.isfinite(feedback_timestamp):
@@ -113,6 +116,8 @@ class RolloutRecording:
 
     def _write(self):
         count, missing, prediction_count, native_cycle_count, duration = 0, 0, 0, 0, 0.0
+        policy_frame_count, manual_frame_count = 0, 0
+        mode_segments, mode_transitions = [], []
         phase, reason = "error", None
         try:
             with (
@@ -144,6 +149,32 @@ class RolloutRecording:
                             images[camera] = relative
                     row["images"] = images
                     missing += len(images) < 2
+                    if row.get("command") is not None:
+                        src = "manual" if row.get("control_source") == "manual" else "policy"
+                        if src == "manual":
+                            manual_frame_count += 1
+                        else:
+                            policy_frame_count += 1
+                        stamp = round(float(row["time"]), 4)
+                        step_no = int(row["step"])
+                        if not mode_segments or mode_segments[-1]["source"] != src:
+                            if mode_segments:
+                                mode_transitions.append({
+                                    "step": step_no,
+                                    "time": stamp,
+                                    "from": mode_segments[-1]["source"],
+                                    "to": src,
+                                })
+                            mode_segments.append({
+                                "source": src,
+                                "start_step": step_no,
+                                "end_step": step_no,
+                                "start_time": stamp,
+                                "end_time": stamp,
+                            })
+                        else:
+                            mode_segments[-1]["end_step"] = step_no
+                            mode_segments[-1]["end_time"] = stamp
                     log.write(json.dumps(row, allow_nan=False) + "\n")
                     log.flush()
                     duration = row["time"]
@@ -153,7 +184,9 @@ class RolloutRecording:
         try:
             info = dict(self.info, phase=phase, reason=reason, frame_count=count,
                         missing_images=missing, prediction_count=prediction_count,
-                        native_cycle_count=native_cycle_count, duration=duration)
+                        native_cycle_count=native_cycle_count, duration=duration,
+                        policy_frame_count=policy_frame_count, manual_frame_count=manual_frame_count,
+                        mode_segments=mode_segments, mode_transitions=mode_transitions)
             marker = self.directory / "recording.tmp"
             marker.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
             marker.replace(self.directory / "recording.json")

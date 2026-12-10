@@ -6,7 +6,10 @@ import math
 import threading
 import time
 
+import numpy as np
+
 from .control import ControlError, JOINT_LIMITS, finite_vector, validate_pose
+from .kinematics import forward_kinematics, matrix_to_rpy, rpy_to_matrix, solve_ik
 from .rollout_recording import RolloutRecording
 from .vla_client import DEFAULT_VLA_CONFIG, PolicyClient, validate_vla_config
 
@@ -136,9 +139,22 @@ class VLARunner:
         self._config = dict(DEFAULT_VLA_CONFIG)
         self._prefetch_future = None
         self._prefetch_lock = threading.Lock()
+        self._is_fixed = False
+        self._control_mode = "policy"
+        self._manual_q = None
+        self._manual_pos = None
+        self._manual_rot = None
+        self._resume_requested = False
+        self._resume_in_flight = False
         self._state = {
             "running": False,
             "phase": "idle",
+            "control_mode": "policy",
+            "fixed_rollout": False,
+            "takeover_count": 0,
+            "policy_steps": 0,
+            "manual_steps": 0,
+            "manual_target_pose": None,
             "step": 0,
             "chunk_index": 0,
             "chunk_size": 0,
@@ -241,9 +257,156 @@ class VLARunner:
                 phase = "error"
             self._state["running"] = False
             self._state["phase"] = phase
+            self._state["control_mode"] = "policy"
+            self._state["manual_target_pose"] = None
+            self._control_mode = "policy"
+            self._resume_requested = False
+            self._resume_in_flight = False
             if reason:
                 self._state["error"] = reason
             self._finish_recording(phase, reason)
+
+    def _format_manual_pose(self):
+        if self._manual_pos is None or self._manual_rot is None or self._manual_q is None:
+            return None
+        rpy = matrix_to_rpy(self._manual_rot)
+        return {
+            "xyz_mm": [round(float(v) * 1000.0, 2) for v in self._manual_pos],
+            "rpy_deg": [round(math.degrees(float(v)), 2) for v in rpy],
+            "gripper": float(self._manual_q[6]),
+        }
+
+    @staticmethod
+    def _num(payload, key, label, lo, hi, default=None):
+        raw = payload.get(key, default)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            raise ControlError(f"{label} 必须是有限数值")
+        val = float(raw)
+        if not lo <= val <= hi:
+            raise ControlError(f"{label} 需在 {lo} 到 {hi} 之间")
+        return val
+
+    def takeover(self):
+        """Pause autonomous VLA policy in place and switch to 30 Hz recorded manual Cartesian control."""
+        with self.lock:
+            if not self._state["running"] or self._stop_event.is_set():
+                raise ControlError("当前没有正在运行的模型推理")
+            if self._is_fixed:
+                raise ControlError("固定轨迹回放中不支持模型接管；请使用停止并保持")
+            if self._state["phase"] == "connecting":
+                raise ControlError("模型正在请求首帧，请等待进入执行后再接管或直接停止")
+            if self._control_mode == "manual" and not self._resume_requested:
+                return self.status()
+            _, joints = self._read_robot_state(self._control)
+            anchored = initial_target(joints, self._config)
+            last = self._state.get("last_action") or joints
+            grip = float(last[6] >= 0.5)
+            self._manual_q = list(anchored[:6]) + [grip]
+            self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
+            with self._prefetch_lock:
+                self._prefetch_future = None
+            was_policy = self._control_mode != "manual"
+            self._control_mode = "manual"
+            self._resume_requested = False
+            self._resume_in_flight = False
+            self._control.policy_target(list(self._manual_q))
+            self._state.update(
+                control_mode="manual",
+                phase="manual",
+                warning=None,
+                takeover_count=self._state["takeover_count"] + (1 if was_policy else 0),
+                manual_target_pose=self._format_manual_pose(),
+                last_action=list(self._manual_q),
+            )
+            return self.status()
+
+    def manual_cartesian(self, payload: dict):
+        """Update end-effector target pose (XYZ mm, Rx/Ry/Rz deg, gripper 0/1) via CLIK during manual takeover."""
+        if not isinstance(payload, dict):
+            raise ControlError("手动控制参数格式无效")
+        with self.lock:
+            if not self._state["running"] or self._control_mode != "manual":
+                raise ControlError("请先点击「手动接管」进入手动控制状态")
+            if self._resume_requested:
+                raise ControlError("正在恢复模型推理，请稍候")
+            mode = payload.get("mode", "delta")
+            if "gripper" in payload and payload["gripper"] is not None:
+                g_val = self._num(payload, "gripper", "夹爪目标", 0.0, 1.0)
+                self._manual_q[6] = 1.0 if g_val >= 0.5 else 0.0
+
+            if mode == "gripper":
+                if "gripper" not in payload or payload["gripper"] is None:
+                    raise ControlError("缺少夹爪目标参数")
+            elif mode == "hold_here":
+                _, joints = self._read_robot_state(self._control)
+                anchored = initial_target(joints, self._config)
+                self._manual_q[:6] = list(anchored[:6])
+                self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
+            elif mode == "delta":
+                dx = self._num(payload, "dx_mm", "dX", -50.0, 50.0, 0.0)
+                dy = self._num(payload, "dy_mm", "dY", -50.0, 50.0, 0.0)
+                dz = self._num(payload, "dz_mm", "dZ", -50.0, 50.0, 0.0)
+                drx = self._num(payload, "drx_deg", "dRx", -25.0, 25.0, 0.0)
+                dry = self._num(payload, "dry_deg", "dRy", -25.0, 25.0, 0.0)
+                drz = self._num(payload, "drz_deg", "dRz", -25.0, 25.0, 0.0)
+                frame = payload.get("frame", "base")
+                if frame not in ("base", "tool"):
+                    raise ControlError("参考坐标系仅支持 base 或 tool")
+                dp = np.array([dx, dy, dz], dtype=np.float64) / 1000.0
+                dR = rpy_to_matrix(math.radians(drx), math.radians(dry), math.radians(drz))
+                if frame == "tool":
+                    cand_pos = self._manual_pos + self._manual_rot @ dp
+                    cand_rot = self._manual_rot @ dR
+                else:
+                    cand_pos = self._manual_pos + dp
+                    cand_rot = dR @ self._manual_rot
+                res = solve_ik(
+                    cand_pos, cand_rot, self._manual_q[:6],
+                    pos_tol_m=2.0e-3, rot_tol_rad=math.radians(2.0),
+                )
+                max_jump = float(np.max(np.abs(res.q - np.asarray(self._manual_q[:6], dtype=np.float64))))
+                if not res.success or max_jump > 0.35:
+                    raise ControlError("目标位姿超出可达空间、接近奇异位或触及关节限位，已保持原位")
+                self._manual_q[:6] = [float(v) for v in res.q]
+                self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
+            elif mode == "absolute":
+                x_mm = self._num(payload, "x_mm", "X 坐标", -900.0, 900.0)
+                y_mm = self._num(payload, "y_mm", "Y 坐标", -900.0, 900.0)
+                z_mm = self._num(payload, "z_mm", "Z 坐标", -300.0, 950.0)
+                rx_deg = self._num(payload, "rx_deg", "Rx 角度", -180.0, 180.0)
+                ry_deg = self._num(payload, "ry_deg", "Ry 角度", -180.0, 180.0)
+                rz_deg = self._num(payload, "rz_deg", "Rz 角度", -180.0, 180.0)
+                cand_pos = np.array([x_mm, y_mm, z_mm], dtype=np.float64) / 1000.0
+                cand_rot = rpy_to_matrix(math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg))
+                res = solve_ik(
+                    cand_pos, cand_rot, self._manual_q[:6],
+                    max_iter=200, pos_tol_m=2.5e-3, rot_tol_rad=math.radians(2.5),
+                )
+                max_jump = float(np.max(np.abs(res.q - np.asarray(self._manual_q[:6], dtype=np.float64))))
+                if not res.success or max_jump > 2.2:
+                    raise ControlError("输入的绝对位姿不可达或关节跳变过大，请调整坐标或角度")
+                self._manual_q[:6] = [float(v) for v in res.q]
+                self._manual_pos, self._manual_rot = forward_kinematics(self._manual_q[:6])
+            else:
+                raise ControlError("未知手动控制指令模式")
+
+            self._state["manual_target_pose"] = self._format_manual_pose()
+            self._state["warning"] = None
+            return self.status()
+
+    def resume_policy(self):
+        """Request a fresh reset=True VLA prediction from the corrected pose and resume autonomous execution."""
+        with self.lock:
+            if not self._state["running"] or self._control_mode != "manual":
+                raise ControlError("当前未处于手动接管状态")
+            if self._resume_requested:
+                return self.status()
+            with self._prefetch_lock:
+                self._prefetch_future = None
+            self._resume_requested = True
+            self._resume_in_flight = False
+            self._state.update(phase="resuming", warning=None)
+            return self.status()
 
     @staticmethod
     def start_observation(cfg, control, cameras):
@@ -309,6 +472,13 @@ class VLARunner:
             self._config = cfg
             self._control = control
             self._cameras = cameras
+            self._is_fixed = fixed_actions is not None
+            self._control_mode = "policy"
+            self._manual_q = None
+            self._manual_pos = None
+            self._manual_rot = None
+            self._resume_requested = False
+            self._resume_in_flight = False
             # A completed rollout can leave a prefetch result for its final observation.
             with self._prefetch_lock:
                 self._prefetch_future = None
@@ -316,6 +486,12 @@ class VLARunner:
             self._state.update(
                 running=True,
                 phase="connecting",
+                control_mode="policy",
+                fixed_rollout=self._is_fixed,
+                takeover_count=0,
+                policy_steps=0,
+                manual_steps=0,
+                manual_target_pose=None,
                 step=0,
                 chunk_index=0,
                 chunk_size=0,
@@ -431,7 +607,7 @@ class VLARunner:
                        fixed=fixed_actions is not None, initial_roundtrip_ms=initial_roundtrip_ms)
 
     def _start_prefetch(self, cfg, state_vec, front_bytes, wrist_bytes, obs_step, *,
-                        prev_chunk_left_over=None, inference_delay=None, execution_horizon=None):
+                        reset=False, prev_chunk_left_over=None, inference_delay=None, execution_horizon=None):
         with self._prefetch_lock:
             if self._prefetch_future is not None and not self._prefetch_future["done"]:
                 return False
@@ -444,7 +620,7 @@ class VLARunner:
         def _worker():
             try:
                 res = self._predict(
-                    cfg, state_vec, front_bytes, wrist_bytes, False, archive, prediction,
+                    cfg, state_vec, front_bytes, wrist_bytes, reset, archive, prediction,
                     prev_chunk_left_over=prev_chunk_left_over,
                     inference_delay=inference_delay,
                     execution_horizon=execution_horizon,
@@ -471,7 +647,7 @@ class VLARunner:
         with self._prefetch_lock:
             return self._prefetch_future is not None and not self._prefetch_future["done"]
 
-    def _run_loop(self, cfg, control, cameras, initial_chunk, initial_target, initial_chunk_time, stop_event,
+    def _run_loop(self, cfg, control, cameras, initial_chunk, start_target, initial_chunk_time, stop_event,
                   prediction_id, *, fixed=False, initial_roundtrip_ms=None):
         period = 1.0 / cfg["control_hz"]
         chunk = list(initial_chunk)
@@ -480,7 +656,7 @@ class VLARunner:
         last_chunk_at = initial_chunk_time
         chunk_exhausted_at = None
         last_camera_ok_at = initial_chunk_time
-        prev_target = list(initial_target)
+        prev_target = list(start_target)
         replan_interval = int(cfg["replan_interval"])
         prefetch_lead = int(cfg["prefetch_lead"])
         blend_steps = int(cfg.get("chunk_blend_steps", 8))
@@ -495,6 +671,9 @@ class VLARunner:
             else 1
         )
         step = 0
+        policy_steps = 0
+        manual_steps = 0
+        max_total_steps = max(max_steps * 4, 18000)
         consecutive_failures = 0
         chunk_prefetch_sent = False
         deadline = self.clock()
@@ -503,8 +682,11 @@ class VLARunner:
             while not stop_event.is_set():
                 if self._recording and self._recording.error:
                     raise ControlError(f"VLA recording failed: {self._recording.error}")
-                if step >= max_steps:
-                    self._safe_hold(control, f"已达到单次最大执行步数 ({max_steps})", phase="completed", stop_event=stop_event)
+                with self.lock:
+                    is_manual = self._control_mode == "manual"
+                if (not is_manual and policy_steps >= max_steps) or step >= max_total_steps:
+                    limit_label = max_steps if not is_manual else max_total_steps
+                    self._safe_hold(control, f"已达到单次最大执行步数 ({limit_label})", phase="completed", stop_event=stop_event)
                     return
 
                 snap, joints = self._read_robot_state(control)
@@ -513,8 +695,127 @@ class VLARunner:
                         if not stop_event.is_set():
                             self._state["running"] = False
                             self._state["phase"] = "holding" if snap.get("state") == "hold" else "idle"
+                            self._state["control_mode"] = "policy"
+                            self._state["manual_target_pose"] = None
+                            self._control_mode = "policy"
                             self._finish_recording(self._state["phase"])
                     return
+
+                if is_manual:
+                    now = self.clock()
+                    front_b, wrist_b, cam_warning, cams_ok = self._read_cameras(cameras, joints, camera_grace)
+                    if cams_ok:
+                        last_camera_ok_at = now
+                    else:
+                        if now - last_camera_ok_at > camera_lost_hold:
+                            self._safe_hold(
+                                control,
+                                f"相机持续丢失画面 (>{camera_lost_hold:.1f} s)",
+                                phase="error",
+                                stop_event=stop_event,
+                            )
+                            return
+                        with self.lock:
+                            self._state["camera_drops"] += 1
+                            self._state["warning"] = cam_warning
+
+                    resumed_to_policy = False
+                    with self.lock:
+                        want_resume = self._resume_requested
+                    if want_resume:
+                        prefetched = self._consume_prefetch()
+                        if prefetched is not None:
+                            self._resume_in_flight = False
+                            if prefetched["error"]:
+                                with self.lock:
+                                    self._resume_requested = False
+                                    self._state["phase"] = "manual"
+                                    self._state["warning"] = f"恢复模型推理失败：{prefetched['error']}"
+                            elif prefetched["result"]:
+                                new_chunk = prefetched["result"]["actions"]
+                                try:
+                                    anchor = initial_target(joints, cfg)
+                                    clamp_and_validate_action(new_chunk[0], anchor, cfg, check_initial_jump=True)
+                                except ControlError as exc:
+                                    with self.lock:
+                                        self._resume_requested = False
+                                        self._state["phase"] = "manual"
+                                        self._state["warning"] = f"恢复推理首帧校验未通过：{exc}"
+                                else:
+                                    chunk = list(new_chunk)
+                                    prediction_id = prefetched["prediction_id"]
+                                    chunk_cursor = 0
+                                    chunk_exec_steps = 0
+                                    chunk_prefetch_sent = False
+                                    chunk_exhausted_at = None
+                                    last_chunk_at = prefetched["finished_at"] or now
+                                    consecutive_failures = 0
+                                    rt_ms = prefetched["result"].get("roundtrip_ms")
+                                    if rt_ms is not None:
+                                        est_delay_steps = max(1, min(max(1, len(chunk) - 1), round(float(rt_ms) / 1000.0 * cfg["control_hz"])))
+                                    with self.lock:
+                                        grip_keep = float(self._manual_q[6] >= 0.5) if self._manual_q else float(anchor[6] >= 0.5)
+                                        prev_target = list(anchor[:6]) + [grip_keep]
+                                        self._control_mode = "policy"
+                                        self._resume_requested = False
+                                        self._state.update(
+                                            control_mode="policy",
+                                            phase="running",
+                                            warning=cam_warning,
+                                            chunks_fetched=self._state["chunks_fetched"] + 1,
+                                            chunk_size=len(chunk),
+                                            consecutive_failures=0,
+                                            **request_timing(prefetched["result"]),
+                                        )
+                                    resumed_to_policy = True
+                        elif not self._resume_in_flight and cams_ok:
+                            with self.lock:
+                                if not stop_event.is_set() and self._start_prefetch(cfg, joints, front_b, wrist_b, step, reset=True):
+                                    self._resume_in_flight = True
+
+                    if not resumed_to_policy:
+                        with self.lock:
+                            if stop_event.is_set():
+                                return
+                            manual_goal = list(self._manual_q)
+                            ee_target_snapshot = dict(self._state["manual_target_pose"]) if self._state["manual_target_pose"] else None
+                        safe_manual, was_clamped = clamp_and_validate_action(
+                            manual_goal,
+                            prev_target,
+                            cfg,
+                            check_initial_jump=False,
+                            current_joints=None,
+                        )
+                        with self.lock:
+                            if stop_event.is_set():
+                                return
+                            safe_manual[6] = float(manual_goal[6] >= 0.5)
+                            command_timestamp = time.monotonic()
+                            control.policy_target(safe_manual)
+                            prev_target = safe_manual
+                            step += 1
+                            manual_steps += 1
+                            if self._recording:
+                                self._recording.append(
+                                    step, joints, safe_manual, front_b, wrist_b,
+                                    snap.get("motor_gripper_rad"),
+                                    feedback_timestamp=snap.get("sample_timestamp"),
+                                    command_timestamp=command_timestamp,
+                                    control_source="manual",
+                                    ee_target_pose=ee_target_snapshot,
+                                )
+                            self._state["step"] = step
+                            self._state["manual_steps"] = manual_steps
+                            self._state["last_action"] = list(safe_manual)
+                            if was_clamped:
+                                self._state["clamped_steps"] += 1
+                        deadline += period
+                        delay = deadline - self.clock()
+                        if delay > 0:
+                            stop_event.wait(delay)
+                        elif delay < -0.1:
+                            deadline = self.clock()
+                        continue
 
                 prefetched = self._consume_prefetch()
                 if prefetched is not None:
@@ -660,16 +961,19 @@ class VLARunner:
                     control.policy_target(safe_action)
                     prev_target = safe_action
                     step += 1
+                    policy_steps += 1
                     if self._recording:
                         self._recording.append(step, joints, safe_action, front_b, wrist_b,
                                                snap.get("motor_gripper_rad"), prediction_id=prediction_id,
                                                action_index=chunk_cursor, reference_action=raw_action if fixed else None,
                                                raw_action=raw_action if not fixed else None,
                                                feedback_timestamp=snap.get("sample_timestamp"),
-                                               command_timestamp=command_timestamp)
+                                               command_timestamp=command_timestamp,
+                                               control_source="policy")
                     chunk_cursor += 1
                     chunk_exec_steps += 1
                     self._state["step"] = step
+                    self._state["policy_steps"] = policy_steps
                     self._state["chunk_index"] = chunk_cursor
                     self._state["last_action"] = list(safe_action)
                     if was_clamped:
