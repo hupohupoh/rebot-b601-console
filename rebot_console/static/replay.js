@@ -56,7 +56,14 @@ window.WorkbenchReplay = (() => {
           </div>
         </section>
         <section class="panel rp-readings" data-rp="readings" hidden>
-          <div class="panel-head rp-head"><h2>关节指令与反馈</h2><span class="muted" data-rp="step"></span></div>
+          <div class="panel-head rp-head">
+            <h2>关节指令与反馈</h2>
+            <div class="rp-step-wrap">
+              <span class="wb-chip rp-mode-chip" data-rp="sourceBadge" hidden></span>
+              <span class="muted" data-rp="step"></span>
+            </div>
+          </div>
+          <div class="rp-segments" data-rp="segments" hidden></div>
           <div class="rp-scroll"><table><thead><tr><th scope="col">角度</th>${Array.from({length:7}, (_, i) => `<th scope="col">J${i+1}</th>`).join("")}</tr></thead><tbody>
           ${[["原始推理","raw_command"],["指令","command"],["反馈","joints"]].map(([label, key]) => `<tr data-joints="${key}"><th scope="row">${label}</th>${"<td>—</td>".repeat(7)}</tr>`).join("")}
           </tbody></table></div>
@@ -160,6 +167,18 @@ window.WorkbenchReplay = (() => {
       element("seek").setAttribute("aria-valuetext", duration(frame.time) + "，第 " + (index+1) + " 帧");
       element("frame").textContent = (index+1) + " / " + frames.length + " 帧";
       element("step").textContent = frame.step == null ? "" : "执行步 " + frame.step;
+      const badge = element("sourceBadge");
+      if (frame.control_source === "manual") {
+        badge.textContent = "手动接管";
+        badge.dataset.source = "manual";
+        badge.hidden = false;
+      } else if (frame.control_source === "policy") {
+        badge.textContent = "模型推理";
+        badge.dataset.source = "policy";
+        badge.hidden = false;
+      } else {
+        badge.hidden = true;
+      }
       schedule();
     }
 
@@ -176,7 +195,7 @@ window.WorkbenchReplay = (() => {
       pause();
       detailRequest?.abort();
       detailRequest = new AbortController();
-      for (const name of ["player","readings","empty","meta","outcome","execBar"]) element(name).hidden = true;
+      for (const name of ["player","readings","empty","meta","outcome","execBar","segments"]) element(name).hidden = true;
       frames = [];
       entry = null;
       for (const {canvas, note} of surfaces) {
@@ -214,6 +233,32 @@ window.WorkbenchReplay = (() => {
         shown = -1;
         await show(0);
         if (id !== loadId || signal.aborted) return;
+        const segHost = element("segments");
+        const segs = Array.isArray(entry.mode_segments) ? entry.mode_segments : [];
+        if (segs.length > 1 || entry.manual_frame_count > 0) {
+          segHost.replaceChildren();
+          const titleSpan = document.createElement("span");
+          titleSpan.className = "rp-seg-label muted";
+          titleSpan.textContent = "控制分段（点击跳转起点）：";
+          segHost.append(titleSpan);
+          segs.forEach((seg) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn rp-seg-pill";
+            btn.dataset.source = seg.source;
+            const name = seg.source === "manual" ? "手动接管" : "模型推理";
+            btn.textContent = `${name} · 步 ${seg.start_step}–${seg.end_step} (${seg.start_time.toFixed(1)}–${seg.end_time.toFixed(1)}s)`;
+            btn.onclick = () => {
+              pause();
+              const idx = frames.findIndex((f) => f.step === seg.start_step);
+              if (idx >= 0) void show(idx);
+            };
+            segHost.append(btn);
+          });
+          segHost.hidden = false;
+        } else {
+          segHost.hidden = true;
+        }
         for (const name of ["player","readings","execBar"]) element(name).hidden = false;
         renderExecState();
       } catch (error) {

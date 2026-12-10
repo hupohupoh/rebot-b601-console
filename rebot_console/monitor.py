@@ -34,7 +34,8 @@ def _inside(directory, name):
     return path if directory in path.parents and path.is_file() else None
 
 
-def _frame(directory, time, values, images, motor_gripper=False, command=None, raw_command=None, step=None, indexed=False):
+def _frame(directory, time, values, images, motor_gripper=False, command=None, raw_command=None,
+           control_source=None, step=None, indexed=False):
     # Our rollout writer indexes images after writing them. Verify the requested
     # path when serving it, avoiding two filesystem lookups per frame on load.
     if indexed:
@@ -46,6 +47,7 @@ def _frame(directory, time, values, images, motor_gripper=False, command=None, r
         "joints": _joint_angles(values, motor_gripper),
         "command": _joint_angles(command),
         "raw_command": _joint_angles(raw_command),
+        "control_source": control_source,
         "step": step,
         "images": files,
     }
@@ -97,9 +99,13 @@ def _frames(kind, directory, log_path, log_stamp, pred_stamp=None):
                 actions = predictions.get(pid)
                 if isinstance(actions, list) and isinstance(idx, int) and 0 <= idx < len(actions):
                     raw_action = actions[idx]
+            src = row.get("control_source")
+            if src is None and kind == "rollout" and row.get("command") is not None:
+                src = "policy"
             frame = _frame(directory, row["time"], row.get("joints"), row.get("images", {}),
                            motor_gripper=kind == "recording", command=row.get("command"),
-                           raw_command=raw_action, step=row.get("step"), indexed=kind == "rollout")
+                           raw_command=raw_action, control_source=src, step=row.get("step"),
+                           indexed=kind == "rollout")
             measured = row.get("motor_gripper_rad")
             if frame["joints"] and type(measured) in (float, int) and math.isfinite(measured):
                 frame["joints"][-1] = measured
@@ -184,7 +190,11 @@ class MonitorRecordings:
         if kind == "rollout":
             entry.update(model=info.get("model"), phase=info.get("phase", "partial"), reason=info.get("reason"),
                          missing_images=info.get("missing_images", 0),
-                         gripper_command_mode=info.get("gripper_command_mode"))
+                         gripper_command_mode=info.get("gripper_command_mode"),
+                         mode_segments=info.get("mode_segments", []),
+                         mode_transitions=info.get("mode_transitions", []),
+                         manual_frame_count=info.get("manual_frame_count", 0),
+                         policy_frame_count=info.get("policy_frame_count", 0))
         return entry, directory, log
 
     def list(self):
@@ -210,8 +220,8 @@ class MonitorRecordings:
     def describe(self, kind, identity):
         entry, frames = self._load(kind, identity)
         return entry, [{"time": f["time"], "joints": f["joints"], "command": f["command"],
-                        "raw_command": f["raw_command"], "step": f["step"],
-                        "cameras": list(f["images"])} for f in frames]
+                        "raw_command": f["raw_command"], "control_source": f["control_source"],
+                        "step": f["step"], "cameras": list(f["images"])} for f in frames]
 
     def image(self, kind, identity, index, camera):
         _, frames = self._load(kind, identity)

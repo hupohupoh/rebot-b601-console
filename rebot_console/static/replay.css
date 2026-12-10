@@ -47,6 +47,22 @@
   padding: 17px 20px;
 }
 .rp-head h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.rp-step-wrap { display: inline-flex; align-items: center; gap: 8px; }
+.rp-mode-chip[data-source="manual"] { background: #fef6e6; color: #94620a; }
+.rp-mode-chip[data-source="policy"] { background: #eef4ff; color: #1d4ed8; }
+.rp-segments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 10px 20px;
+  border-top: 1px solid var(--line);
+  background: #fafbfc;
+  font-size: 12px;
+}
+.rp-seg-pill { height: 26px; padding: 2px 9px; font-size: 11.5px; }
+.rp-seg-pill[data-source="manual"] { border-color: #d9b878; background: #fffaf0; color: #86561b; }
+.rp-seg-pill[data-source="policy"] { border-color: #b9cdf5; background: #f3f7ff; color: #1e469e; }
 .rp-source { white-space: nowrap; }
 .rp-cameras { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; }
 .rp-cameras figure { position: relative; margin: 0; }

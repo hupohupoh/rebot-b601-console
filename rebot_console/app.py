@@ -15,6 +15,7 @@ from .devices import validate_camera_config
 from .inference_connection import transport_for, verify_transport
 from .inference_service import managed_model, service_command
 from .joint_monitor import JointMonitor
+from .kinematics import pose_dict_from_joints
 from .capture_trial import capture_trial
 from .control import (
     ControlError,
@@ -767,6 +768,10 @@ class ConsoleApp:
                 if self.pulse_process:
                     raise ControlError("请等待重力补偿测试结束")
                 if self.vla.status()["running"]:
+                    if self.vla.status().get("control_mode") == "manual":
+                        self.last_heartbeat = time.monotonic()
+                        self.vla.manual_cartesian({"mode": "gripper", "gripper": payload.get("value")})
+                        return self.status()
                     raise ControlError("VLA 自主策略正在执行，请先停止策略并保持")
                 control = self.control
                 gripper_config = dict(self.gripper_config)
@@ -808,6 +813,10 @@ class ConsoleApp:
                 if self.pulse_process:
                     raise ControlError("请等待重力补偿测试结束")
                 if self.vla.status()["running"]:
+                    if self.vla.status().get("control_mode") == "manual":
+                        self.last_heartbeat = time.monotonic()
+                        self.vla.manual_cartesian({"mode": "gripper", "gripper": payload.get("value")})
+                        return self.status()
                     raise ControlError("VLA 自主策略正在执行，请先停止策略并保持")
                 if not self.recording or payload.get("episode_id") != self.recording["id"]:
                     raise ControlError("当前片段未在录制")
@@ -835,7 +844,9 @@ class ConsoleApp:
                     self.pulse_message = "正在停止并核实失能"
                     return self.status()
                 raise ControlError("请等待重力补偿测试结束")
-            if self.vla.status()["running"] and action not in ("hold", "vla_stop"):
+            if self.vla.status()["running"] and action not in (
+                "hold", "vla_stop", "vla_takeover", "vla_manual_cartesian", "vla_resume"
+            ):
                 raise ControlError("VLA 自主策略正在执行，请先停止策略并保持")
             if action == "gravity_pulse":
                 if not self.allow_hardware:
@@ -1058,6 +1069,15 @@ class ConsoleApp:
                 self.vla.start(cfg, self.control, self.cameras)
             elif action == "vla_stop":
                 self.vla.stop()
+            elif action == "vla_takeover":
+                self.last_heartbeat = time.monotonic()
+                self.vla.takeover()
+            elif action == "vla_manual_cartesian":
+                self.last_heartbeat = time.monotonic()
+                self.vla.manual_cartesian(payload)
+            elif action == "vla_resume":
+                self.last_heartbeat = time.monotonic()
+                self.vla.resume_policy()
             elif action == "clear_error":
                 snapshot = self.control.snapshot()
                 if snapshot.get("powered"):
@@ -1212,11 +1232,18 @@ class ConsoleApp:
         stamp = snapshot.get("sample_timestamp")
         if snapshot.get("feedback_valid") and isinstance(stamp, (int, float)):
             snapshot["feedback_age_ms"] = round(max(0, time.monotonic() - stamp) * 1000, 1)
+        ee_pose = None
+        if snapshot.get("connected") and snapshot.get("feedback_valid"):
+            try:
+                jvec = finite_vector(snapshot.get("joints"), 7)
+                ee_pose = pose_dict_from_joints(jvec[:6], jvec[6])
+            except (ValueError, ControlError):
+                ee_pose = None
         hardware = hardware_preflight(self.hardware_config_path, self.allow_hardware)
         if self.native_config:
             hardware = {"ready": True, "missing": [], "backend": "dmcan"}
         hardware.pop("config", None)
-        return {**snapshot, "mode": mode, "recording": recording,
+        return {**snapshot, "ee_pose": ee_pose, "mode": mode, "recording": recording,
                 "joint_preview": self.joint_monitor.snapshot(),
                 "capture_test": trial_result, "vla_preview": preview,
                 "gravity_pulse": {"enabled": self.allow_hardware, "running": pulse_running,

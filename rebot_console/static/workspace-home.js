@@ -9,11 +9,31 @@ window.WorkbenchHome = (() => {
     smolvla_005000: { label: "SmolVLA", url: "http://127.0.0.1:18067" },
   };
   const targets = ["A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"];
+  const stepTiers = [
+    { key: "1", label: "1 · 精细 2mm / 1°", mm: 2.0, deg: 1.0 },
+    { key: "2", label: "2 · 标准 5mm / 2.5°", mm: 5.0, deg: 2.5 },
+    { key: "3", label: "3 · 快速 12mm / 5°", mm: 12.0, deg: 5.0 },
+  ];
+  const keyBindings = {
+    w: { axis: "dx_mm", sign: 1, label: "+X 前" },
+    s: { axis: "dx_mm", sign: -1, label: "-X 后" },
+    a: { axis: "dy_mm", sign: 1, label: "+Y 左" },
+    d: { axis: "dy_mm", sign: -1, label: "-Y 右" },
+    e: { axis: "dz_mm", sign: 1, label: "+Z 上" },
+    q: { axis: "dz_mm", sign: -1, label: "-Z 下" },
+    u: { axis: "drx_deg", sign: -1, label: "-Rx 横滚" },
+    o: { axis: "drx_deg", sign: 1, label: "+Rx 横滚" },
+    i: { axis: "dry_deg", sign: 1, label: "+Ry 俯仰" },
+    k: { axis: "dry_deg", sign: -1, label: "-Ry 俯仰" },
+    j: { axis: "drz_deg", sign: 1, label: "+Rz 偏航" },
+    l: { axis: "drz_deg", sign: -1, label: "-Rz 偏航" },
+  };
   const addresses = new Map();
   const streams = new Map();
   const gpuChoices = new Map();
   let gpuInfo, gpuRequest, gpuTimer, gpuError = "";
   const draft = {model: "", type: "pick", target: "A1", custom: ""};
+  const teleop = {tier: 1, frame: "base", busy: false, lastKeyAt: 0, absEdited: false};
   let root, current, pending = "", savedModel = "", savedTask = "", savedUrl = "";
   const el = id => root.querySelector("#wh-" + id);
   const online = () => Boolean(window.WB.online && current);
@@ -79,11 +99,83 @@ window.WorkbenchHome = (() => {
         </div>
         <div class="wh-execute">
           <div id="wh-reason" class="wh-reason" aria-live="polite"></div>
+          <button type="button" class="btn wh-takeover-btn" id="wh-takeover" disabled>手动接管（保持并键控末端）</button>
+          <section class="wh-teleop" id="wh-teleop" hidden aria-label="手动接管键盘控制">
+            <div class="wh-teleop-head">
+              <strong>键盘末端控制（30 Hz 持续采集中）</strong>
+              <div class="wh-teleop-frame">
+                <button type="button" class="btn" id="wh-frame-base" aria-pressed="true">基座系</button>
+                <button type="button" class="btn" id="wh-frame-tool" aria-pressed="false">末端系</button>
+              </div>
+            </div>
+            <div class="wh-pose-readout">
+              <div><span>实测末端</span><code id="wh-pose-actual">—</code></div>
+              <div><span>目标末端</span><code id="wh-pose-target">—</code></div>
+            </div>
+            <div class="wh-tier-bar" role="group" aria-label="步长档位">
+              ${stepTiers.map((t, idx) => `<button type="button" class="btn" data-tier="${idx}" aria-pressed="${idx === 1}">${t.label}</button>`).join("")}
+            </div>
+            <div class="wh-keypads">
+              <div class="wh-keypad">
+                <span class="wh-keypad-title">位置 XYZ (WASD + QE)</span>
+                <div class="wh-keygrid">
+                  <button type="button" class="btn" data-tkey="q"><kbd>Q</kbd> -Z下</button>
+                  <button type="button" class="btn" data-tkey="w"><kbd>W</kbd> +X前</button>
+                  <button type="button" class="btn" data-tkey="e"><kbd>E</kbd> +Z上</button>
+                  <button type="button" class="btn" data-tkey="a"><kbd>A</kbd> +Y左</button>
+                  <button type="button" class="btn" data-tkey="s"><kbd>S</kbd> -X后</button>
+                  <button type="button" class="btn" data-tkey="d"><kbd>D</kbd> -Y右</button>
+                </div>
+              </div>
+              <div class="wh-keypad">
+                <span class="wh-keypad-title">姿态角 Rx/Ry/Rz (UIO + JKL)</span>
+                <div class="wh-keygrid">
+                  <button type="button" class="btn" data-tkey="u"><kbd>U</kbd> -Rx</button>
+                  <button type="button" class="btn" data-tkey="i"><kbd>I</kbd> +Ry</button>
+                  <button type="button" class="btn" data-tkey="o"><kbd>O</kbd> +Rx</button>
+                  <button type="button" class="btn" data-tkey="j"><kbd>J</kbd> +Rz</button>
+                  <button type="button" class="btn" data-tkey="k"><kbd>K</kbd> -Ry</button>
+                  <button type="button" class="btn" data-tkey="l"><kbd>L</kbd> -Rz</button>
+                </div>
+              </div>
+            </div>
+            <div class="wh-teleop-gripper">
+              <button type="button" class="btn" id="wh-teleop-open"><kbd>Z</kbd> 张开夹爪</button>
+              <button type="button" class="btn" id="wh-teleop-close"><kbd>C</kbd> 闭合夹爪</button>
+              <button type="button" class="btn" id="wh-teleop-hold"><kbd>X</kbd> 原地锁定</button>
+            </div>
+            <details class="wh-abs-box">
+              <summary>输入绝对末端坐标与角度 (mm / °)</summary>
+              <div class="wh-abs-grid">
+                <label>X(mm)<input type="number" step="1" id="wh-abs-x"></label>
+                <label>Y(mm)<input type="number" step="1" id="wh-abs-y"></label>
+                <label>Z(mm)<input type="number" step="1" id="wh-abs-z"></label>
+                <label>Rx(°)<input type="number" step="0.5" id="wh-abs-rx"></label>
+                <label>Ry(°)<input type="number" step="0.5" id="wh-abs-ry"></label>
+                <label>Rz(°)<input type="number" step="0.5" id="wh-abs-rz"></label>
+              </div>
+              <div class="wh-abs-actions">
+                <button type="button" class="btn" id="wh-abs-fill">填入实测位姿</button>
+                <button type="button" class="btn primary" id="wh-abs-go">移动到绝对位姿</button>
+              </div>
+            </details>
+          </section>
+          <details class="wh-keyhelp" id="wh-keyhelp">
+            <summary>接管键盘方案说明（XYZ 坐标 · Rx/Ry/Rz 角度 · 夹爪）</summary>
+            <p>模型运行中点上方<b>「手动接管」</b>即可锁定原地并用键盘纠偏；再点一次<b>「恢复模型推理」</b>继续自主执行，全程 30 Hz 连续录制并自动标记手动/推理分段。</p>
+            <ul>
+              <li><b>平移 XYZ</b>：<kbd>W</kbd>/<kbd>S</kbd> 前后(±X)，<kbd>A</kbd>/<kbd>D</kbd> 左右(±Y)，<kbd>E</kbd>/<kbd>Q</kbd> 上下(±Z)</li>
+              <li><b>旋转角度</b>：<kbd>U</kbd>/<kbd>O</kbd> 横滚(∓Rx)，<kbd>I</kbd>/<kbd>K</kbd> 俯仰(±Ry)，<kbd>J</kbd>/<kbd>L</kbd> 偏航(±Rz)</li>
+              <li><b>夹爪与档位</b>：<kbd>Z</kbd> 张开，<kbd>C</kbd> 闭合，<kbd>X</kbd> 原地锁定，<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> 切换步长档位</li>
+            </ul>
+          </details>
           <div class="wh-execution-actions"><button type="button" class="btn" id="wh-preview" disabled>单次推理</button>
             <button type="button" class="btn primary wh-run" id="wh-run" disabled>开始实机运行</button></div>
         </div>
         <dl class="wh-run-stats">
-          <div><dt>已执行</dt><dd id="wh-steps">—</dd></div>
+          <div><dt>已采集 (30Hz)</dt><dd id="wh-steps">—</dd></div>
+          <div><dt>模型推理</dt><dd id="wh-policy-steps">—</dd></div>
+          <div><dt>手动接管</dt><dd id="wh-manual-steps">—</dd></div>
         </dl>
         <p id="wh-warning" class="wh-warning" role="status" hidden></p>
       </section>
@@ -296,7 +388,8 @@ window.WorkbenchHome = (() => {
       : gripperTarget != null && gripperTarget >= openLimit ? "已张开"
       : Number.isFinite(s.joints?.[6]) ? `开度 ${Math.round(Math.max(0, Math.min(1, s.joints[6])) * 100)}%` : "可控制";
     indicator("gripper-state", gripperLabel, !available || fault ? "" : powered && !running ? "good" : "");
-    const canGrip = unlocked && powered && !fault && (teaching || hold);
+    const isManualNow = running && v.control_mode === "manual";
+    const canGrip = (unlocked && powered && !fault && (teaching || hold)) || (available && isManualNow && v.phase !== "resuming" && !pending);
     setButton("gripper-open", pending === "gripper-open" ? "张开中…" : "张开", canGrip);
     setButton("gripper-close", pending === "gripper-close" ? "闭合中…" : "闭合", canGrip);
     setButton("link", linking ? "连接中…" : connection?.connected ? "重新连接" : "连接服务器",
@@ -340,14 +433,47 @@ window.WorkbenchHome = (() => {
     }
     const previewingPolicy = pending === "preview" || s.vla_preview?.phase === "pending";
     const previewReady = previewMatches();
-    const phase = !available ? "未知" : running ? (v.phase === "connecting" ? "等待首帧" : "执行中")
+    const isManual = running && v.control_mode === "manual";
+    const isResuming = isManual && v.phase === "resuming";
+    const canTakeover = running && !v.fixed_rollout && v.phase !== "connecting";
+    const phase = !available ? "未知"
+      : isResuming ? "恢复推理中"
+      : isManual ? "手动接管中"
+      : running ? (v.phase === "connecting" ? "等待首帧" : "执行中")
       : previewingPolicy ? "试算中" : previewReady && !why ? "可运行"
       : v.phase === "error" ? "上次执行中断" : v.phase === "completed" ? "上次已完成"
       : v.phase === "holding" ? "上次已停止" : !why ? "可试算" : "待准备";
-    indicator("phase", phase, !available ? "" : v.phase === "error" ? "bad" : running || !why ? "good" : "");
-    el("reason").textContent = running ? (v.phase === "connecting" ? "正在等待服务端首批动作。" : "停止后保持当前姿态。")
+    indicator("phase", phase, !available ? "" : v.phase === "error" ? "bad" : (isManual || isResuming) ? "wait" : running || !why ? "good" : "");
+    el("reason").textContent = isResuming ? "正在从当前姿态请求新模型动作块，30 Hz 保持采集中…"
+      : isManual ? "已锁定原地并切入手动接管（30 Hz 采集中），用键盘或下方按钮调整末端至正轨。"
+      : running ? (v.phase === "connecting" ? "正在等待服务端首批动作。" : "运行中：若轨迹异常可点下方「手动接管」原地修正。")
       : why || (previewingPolicy ? "正在请求模型，机械臂保持当前姿态。" : previewReady
         ? `模型返回 ${s.vla_preview.steps} 步动作。确认工作区清空后可运行。` : "先单次推理，检查模型能否从当前姿态生成动作。");
+    const takeoverLabel = isResuming ? "正在恢复模型推理…"
+      : isManual ? "恢复模型推理（继续采集）"
+      : "手动接管（保持并键控末端）";
+    setButton("takeover", takeoverLabel, available && canTakeover && !isResuming && pending !== "takeover");
+    el("takeover").classList.toggle("is-manual", isManual);
+    el("takeover").classList.toggle("is-ready", canTakeover && !isManual);
+    el("teleop").hidden = !isManual;
+    el("keyhelp").hidden = isManual;
+    if (isManual) {
+      const fmtPose = p => p ? `X ${p.xyz_mm[0].toFixed(1)}  Y ${p.xyz_mm[1].toFixed(1)}  Z ${p.xyz_mm[2].toFixed(1)} mm · Rx ${p.rpy_deg[0].toFixed(1)}° Ry ${p.rpy_deg[1].toFixed(1)}° Rz ${p.rpy_deg[2].toFixed(1)}°` : "—";
+      el("pose-actual").textContent = fmtPose(s.ee_pose);
+      el("pose-target").textContent = fmtPose(v.manual_target_pose || s.ee_pose);
+      el("frame-base").setAttribute("aria-pressed", String(teleop.frame === "base"));
+      el("frame-tool").setAttribute("aria-pressed", String(teleop.frame === "tool"));
+      for (const btn of root.querySelectorAll("[data-tier]")) {
+        btn.setAttribute("aria-pressed", String(Number(btn.dataset.tier) === teleop.tier));
+      }
+      const refPose = v.manual_target_pose || s.ee_pose;
+      if (refPose && !teleop.absEdited) {
+        ["x", "y", "z"].forEach((k, idx) => { el("abs-" + k).value = refPose.xyz_mm[idx].toFixed(1); });
+        ["rx", "ry", "rz"].forEach((k, idx) => { el("abs-" + k).value = refPose.rpy_deg[idx].toFixed(1); });
+      }
+    } else {
+      teleop.absEdited = false;
+    }
     setButton("preview", previewingPolicy ? "试算中…" : "单次推理", unlocked && !previewingPolicy && !why);
     const runLabel = s.hardware?.backend === "mock" ? "开始模拟运行" : "开始实机运行";
     setButton("run", running ? "停止并保持" : pending === "start" ? "正在启动…" : runLabel,
@@ -366,7 +492,10 @@ window.WorkbenchHome = (() => {
       const deg = angles?.[i];
       el("j"+i).textContent = Number.isFinite(deg) ? `${deg.toFixed(1)}°` : "—";
     }
-    el("steps").textContent = available && Number.isFinite(v.step) ? `${v.step} 步` : "—";
+    el("steps").textContent = available && Number.isFinite(v.step) ? `${v.step} 帧` : "—";
+    el("policy-steps").textContent = available && Number.isFinite(v.policy_steps) ? `${v.policy_steps} 帧` : "—";
+    el("manual-steps").textContent = available && Number.isFinite(v.manual_steps)
+      ? `${v.manual_steps} 帧${v.takeover_count ? ` (${v.takeover_count}次)` : ""}` : "—";
     for (const [role] of roles) {
       const camera = s.cameras?.[role];
       el(role+"-age").textContent = available && camera?.connected && !camera.simulated ? ms(camera.frame_age_ms) : "—";
@@ -488,6 +617,72 @@ window.WorkbenchHome = (() => {
     }
   }
 
+  async function sendManualCartesian(payload) {
+    if (teleop.busy || !current?.vla?.running || current?.vla?.control_mode !== "manual") return;
+    teleop.busy = true;
+    try {
+      await window.WB.command("vla_manual_cartesian", payload);
+    } catch (error) {
+      window.WB.notify(error.message);
+    } finally {
+      teleop.busy = false;
+      if (root) render();
+    }
+  }
+
+  function triggerTeleopKey(key) {
+    const spec = keyBindings[key];
+    if (!spec) return false;
+    const tier = stepTiers[teleop.tier] || stepTiers[1];
+    const stepVal = spec.axis.endsWith("_mm") ? tier.mm * spec.sign : tier.deg * spec.sign;
+    teleop.absEdited = false;
+    void sendManualCartesian({mode: "delta", frame: teleop.frame, [spec.axis]: stepVal});
+    return true;
+  }
+
+  function onKeyDown(event) {
+    if (!root || !current?.vla?.running || current?.vla?.control_mode !== "manual") return;
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
+    const key = event.key.toLowerCase();
+    if (key === "1" || key === "2" || key === "3") {
+      event.preventDefault();
+      teleop.tier = Number(key) - 1;
+      render();
+      return;
+    }
+    if (key === "z" || key === "[") {
+      event.preventDefault();
+      void sendManualCartesian({mode: "gripper", gripper: 1});
+      return;
+    }
+    if (key === "c" || key === "]") {
+      event.preventDefault();
+      void sendManualCartesian({mode: "gripper", gripper: 0});
+      return;
+    }
+    if (key === "x" || key === "backspace") {
+      event.preventDefault();
+      teleop.absEdited = false;
+      void sendManualCartesian({mode: "hold_here"});
+      return;
+    }
+    if (Object.hasOwn(keyBindings, key)) {
+      event.preventDefault();
+      const now = performance.now();
+      if (event.repeat && (teleop.busy || now - teleop.lastKeyAt < 75)) return;
+      teleop.lastKeyAt = now;
+      triggerTeleopKey(key);
+    }
+  }
+
+  function fillAbsInputs(pose) {
+    if (!pose) return;
+    ["x", "y", "z"].forEach((k, idx) => { el("abs-" + k).value = pose.xyz_mm[idx].toFixed(1); });
+    ["rx", "ry", "rz"].forEach((k, idx) => { el("abs-" + k).value = pose.rpy_deg[idx].toFixed(1); });
+  }
+
   function mount(container) {
     root = container;
     root.innerHTML = markup();
@@ -536,6 +731,37 @@ window.WorkbenchHome = (() => {
     el("preview").onclick = () => void perform("preview", () => window.WB.command("vla_preview",
       {config:config(), require_probe:true, require_connection:true}));
     el("clear").onclick = () => void perform("clear", () => window.WB.command("clear_error"));
+    el("takeover").onclick = () => {
+      if (!current?.vla?.running || current.vla.fixed_rollout) return;
+      const isManual = current.vla.control_mode === "manual";
+      teleop.absEdited = false;
+      void perform("takeover", () => window.WB.command(isManual ? "vla_resume" : "vla_takeover"));
+    };
+    el("frame-base").onclick = () => { teleop.frame = "base"; render(); };
+    el("frame-tool").onclick = () => { teleop.frame = "tool"; render(); };
+    el("teleop").addEventListener("click", event => {
+      const tierBtn = event.target.closest("[data-tier]");
+      if (tierBtn) { teleop.tier = Number(tierBtn.dataset.tier); render(); return; }
+      const keyBtn = event.target.closest("[data-tkey]");
+      if (keyBtn) { triggerTeleopKey(keyBtn.dataset.tkey); }
+    });
+    el("teleop-open").onclick = () => void sendManualCartesian({mode: "gripper", gripper: 1});
+    el("teleop-close").onclick = () => void sendManualCartesian({mode: "gripper", gripper: 0});
+    el("teleop-hold").onclick = () => { teleop.absEdited = false; void sendManualCartesian({mode: "hold_here"}); };
+    for (const k of ["x", "y", "z", "rx", "ry", "rz"]) {
+      el("abs-" + k).oninput = () => { teleop.absEdited = true; };
+    }
+    el("abs-fill").onclick = () => { teleop.absEdited = true; fillAbsInputs(current?.ee_pose); };
+    el("abs-go").onclick = () => {
+      const vals = {};
+      for (const [id, field] of [["x","x_mm"],["y","y_mm"],["z","z_mm"],["rx","rx_deg"],["ry","ry_deg"],["rz","rz_deg"]]) {
+        const v = Number(el("abs-" + id).value);
+        if (!Number.isFinite(v)) { window.WB.notify("请填写有效的末端坐标与角度数值"); return; }
+        vals[field] = v;
+      }
+      teleop.absEdited = false;
+      void sendManualCartesian({mode: "absolute", ...vals});
+    };
     el("run").onclick = () => {
       if (active()) return void perform("stop", () => window.WB.command("vla_stop"));
       if (blockingReason() || !previewMatches()) return;
@@ -544,6 +770,7 @@ window.WorkbenchHome = (() => {
       }));
     };
     document.addEventListener("visibilitychange", refreshCameras);
+    window.addEventListener("keydown", onKeyDown);
     update(window.WB.status);
   }
 
@@ -559,6 +786,7 @@ window.WorkbenchHome = (() => {
 
   function leave() {
     document.removeEventListener("visibilitychange", refreshCameras);
+    window.removeEventListener("keydown", onKeyDown);
     for (const controller of streams.values()) controller.abort();
     streams.clear();
     clearInterval(gpuTimer);
