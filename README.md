@@ -161,4 +161,4 @@ cd /home/isaac/rebot_console
 - [社区手拖 LeRobot 数据集](https://huggingface.co/datasets/sotata/okura-kinesthetic-wrist-7d)：参考下一帧标签与手部遮挡问题；其机器人不同。
 - [LeRobotDataset v3](https://huggingface.co/docs/lerobot/main/lerobot-dataset-v3)：使用现有 API 写入标准格式。
 
-详细数据采集设计见同目录的 `B601-DM_重力补偿示教与VLA数据集方案.md`。
+详细数据采集设计见 [`docs/项目预案/B601-DM_重力补偿示教与VLA数据集方案.md`](docs/项目预案/B601-DM_重力补偿示教与VLA数据集方案.md)。
